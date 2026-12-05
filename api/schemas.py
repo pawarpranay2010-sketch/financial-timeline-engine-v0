@@ -67,6 +67,32 @@ class ApiKeyCreatedResponse(BaseModel):
     created_at: str
 
 
+class ApiKeyRecoveredResponse(BaseModel):
+    """Recovery response. The replacement ``key`` appears HERE AND ONLY HERE.
+
+    A lost secret is never re-readable (only its SHA-256 digest was stored).
+    Recovery therefore issues ONE replacement credential, shown exactly once;
+    every later request gets 409 ``API_KEY_ALREADY_RECOVERED`` with the
+    replacement's id and no secret.
+    """
+
+    id: str = Field(..., description="Public id of the NEW credential (UUID v4)")
+    name: str
+    environment: str
+    key: str = Field(
+        ...,
+        description="The replacement raw key — shown EXACTLY ONCE. Store it now.",
+        examples=["plx_test_EXAMPLE_ONLY_NOT_A_REAL_KEY"],
+    )
+    key_prefix: str
+    status: str = Field(..., description="ACTIVE")
+    created_at: str
+    recovered_from: str = Field(..., description="Public id of the replaced (lost) key")
+    usage_preserved: bool = Field(
+        ..., description="True: the replacement inherits the old key's monthly usage"
+    )
+
+
 class TenantProvisionRequest(BaseModel):
     """Owner-only provisioning of ONE new developer tenant.
 

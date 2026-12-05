@@ -55,7 +55,11 @@ CONFIGURATION (all values overridable by flag or environment)
 =============================================================
     PLATRIXA_API_BASE_URL       hosted API origin. MUST be https, or plain http
                                 ONLY for a loopback host. Default: none.
-    PLATRIXA_API_KEY            tenant API key (never logged, never printed)
+    PLATRIXA_API_KEY            the WORKER credential, '<tenant_id>:<secret>'
+                                (issued by the owner plane; a customer tenant
+                                key is NOT accepted by worker routes). Never
+                                logged, never printed, never sent anywhere but
+                                the API.
     PLATRIXA_WORKER_ID          bounded lease-owner label (^[A-Za-z0-9._-]{1,128}$)
     PLATRIXA_LOCAL_BRIDGE_URL   default http://127.0.0.1:8081 (loopback only)
     PLATRIXA_LOCAL_BRIDGE_KEY   optional device bridge key (separate credential)
@@ -1321,7 +1325,26 @@ class OutboundInferenceWorker:
         self._bridge_base_url = normalize_bridge_url(config.bridge_url)
         self._api_key = (config.api_key or "").strip()
         if not self._api_key:
-            raise WorkerConfigError(f"no API key configured ({API_KEY_ENV} / --api-key)")
+            raise WorkerConfigError(f"no worker credential configured ({API_KEY_ENV} / --api-key)")
+        # Worker routes accept ONLY a dedicated worker credential, whose canonical
+        # shape is "<tenant_id>:<secret>" (see
+        # backend/auth/worker_credentials.py). The transport header is the same
+        # as before, so the value is validated here, at startup, instead of
+        # letting an almost-credential loop against 401 forever. A value with no
+        # separator is left alone (legacy/dev harnesses), but a value that looks
+        # like a credential must parse strictly.
+        if ":" in self._api_key:
+            tenant_part, _sep, secret_part = self._api_key.partition(":")
+            if (
+                ":" in secret_part
+                or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", tenant_part)
+                or not re.match(r"^[\x21-\x7E]{16,256}$", secret_part)
+            ):
+                raise WorkerConfigError(
+                    "worker credential must be '<tenant_id>:<secret>' with exactly one ':', "
+                    "a bounded tenant id [A-Za-z0-9][A-Za-z0-9._-]{0,63} and a 16+ character "
+                    "printable secret (no whitespace, no colon)"
+                )
         self._worker_id = (config.worker_id or "").strip()
         if not BOUNDED_IDENTIFIER_RE.match(self._worker_id):
             raise WorkerConfigError(

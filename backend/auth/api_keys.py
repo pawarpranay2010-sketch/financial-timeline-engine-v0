@@ -90,6 +90,10 @@ MGMT_NONCE_UNAVAILABLE = "NONCE_STORE_UNAVAILABLE"
 
 KEY_NOT_FOUND = "API_KEY_NOT_FOUND"
 KEY_REVOKED = "API_KEY_REVOKED"
+#: A key that already has a replacement credential. Recovery reveals a secret
+#: exactly once, so a repeat request names the existing replacement instead of
+#: minting (or re-revealing) another one.
+KEY_ALREADY_RECOVERED = "API_KEY_ALREADY_RECOVERED"
 
 
 class ApiKeyStoreError(Exception):
@@ -186,6 +190,17 @@ def api_key_model():
         )
 
         revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+        # Recovery lineage: the id of the key this credential REPLACED. NULL
+        # for a normal creation. Unique per tenant (partial unique index in
+        # platrixa_api_keys_schema.sql), so one lost key can be recovered at
+        # most once — a duplicate request cannot mint a second secret.
+        replaces_key_id = Column(
+            String(36),
+            nullable=True,
+            index=True,
+            comment="Recovery lineage: the replaced key id (NULL for normal creation)",
+        )
 
         def to_safe_dict(self) -> dict:
             """Serialisable view WITHOUT key material (raw or hashed)."""
@@ -779,6 +794,142 @@ def rotate_api_key(tenant_id: str, key_id: str) -> Tuple[Optional[dict], str]:
         raise
     except Exception as exc:
         raise ApiKeyStoreError("rotation failed") from exc
+
+
+def recover_api_key(tenant_id: str, key_id: str) -> Tuple[Optional[dict], str]:
+    """Issue a REPLACEMENT credential for a lost key. ``(view_or_none, code)``.
+
+    A lost secret is NOT recoverable: only its SHA-256 digest was ever stored,
+    so there is no original to reveal. "Recovery" therefore has exactly one
+    honest meaning, and this function implements only that:
+
+      * ONE fresh secret is generated and returned EXACTLY ONCE;
+      * the lost key is revoked in the SAME transaction (a recovered key is
+        never left active beside its replacement);
+      * the replacement inherits the lost key's tenant, environment and
+        **monthly usage** — recovery must not be a free quota reset;
+      * the lineage (``replaces_key_id``) is unique per tenant, so concurrent
+        or repeated recovery of the same key can only ever produce ONE
+        replacement: the first reveals the secret, every later request gets
+        ``KEY_ALREADY_RECOVERED`` and the replacement's id — never a secret.
+
+    Historical jobs and results are untouched: they are owned by ``tenant_id``,
+    which does not change, so a recovered credential reads the same history.
+    Worker credentials are a separate registry and are unaffected; they keep
+    working until explicitly revoked.
+    """
+    from sqlalchemy import select, update
+    from sqlalchemy.exc import IntegrityError
+
+    from backend.auth.models import TenantQuota, current_usage_month
+
+    if not _looks_like_uuid(key_id):
+        return None, KEY_NOT_FOUND
+
+    last_error: Optional[Exception] = None
+    for _attempt in range(_MAX_GENERATION_ATTEMPTS):
+        try:
+            with _session() as session:
+                old = _scoped_row(session, tenant_id, key_id, for_update=True)
+                if old is None:
+                    session.rollback()
+                    return None, KEY_NOT_FOUND
+
+                model = api_key_model()
+                existing = session.execute(
+                    select(model).where(
+                        model.tenant_id == tenant_id,
+                        model.replaces_key_id == key_id,
+                    )
+                ).scalar_one_or_none()
+                if existing is not None:
+                    session.rollback()
+                    return {
+                        "replacement_key_id": existing.id,
+                        "recovered_from": key_id,
+                        "tenant_id": tenant_id,
+                        "status": existing.status,
+                    }, KEY_ALREADY_RECOVERED
+
+                environment = old.environment or DEFAULT_ENVIRONMENT
+                raw_key, key_prefix, key_hash = generate_raw_key(environment)
+                now = datetime.now(timezone.utc)
+                new_id = str(uuid.uuid4())
+
+                old_quota = session.execute(
+                    select(TenantQuota)
+                    .where(TenantQuota.api_key_hash == old.key_hash)
+                    .with_for_update()
+                ).scalar_one_or_none()
+
+                # Revoke the lost credential in the same transaction. An
+                # already-revoked key keeps its original revoked_at (the CHECK
+                # constraint requires REVOKED ⇔ revoked_at IS NOT NULL).
+                if old.status != "REVOKED":
+                    old.status = "REVOKED"
+                    old.revoked_at = now
+                session.execute(
+                    update(TenantQuota)
+                    .where(TenantQuota.api_key_hash == old.key_hash)
+                    .values(is_active=False)
+                    .execution_options(synchronize_session=False)
+                )
+
+                session.add(
+                    model(
+                        id=new_id,
+                        tenant_id=tenant_id,
+                        name=(old.name + " (recovered)")[:MAX_NAME_LEN],
+                        key_prefix=key_prefix,
+                        key_hash=key_hash,
+                        environment=environment,
+                        status="ACTIVE",
+                        created_at=now,
+                        replaces_key_id=key_id,
+                    )
+                )
+                session.add(
+                    TenantQuota(
+                        api_key_hash=key_hash,
+                        tenant_id=tenant_id,
+                        monthly_limit=(
+                            old_quota.monthly_limit if old_quota else DEFAULT_MONTHLY_LIMIT
+                        ),
+                        # Usage is PRESERVED, not reset: recovery must not buy
+                        # a fresh monthly allowance.
+                        current_month_usage=(
+                            old_quota.current_month_usage if old_quota else 0
+                        ),
+                        usage_month=(
+                            old_quota.usage_month if old_quota else current_usage_month()
+                        ),
+                        is_active=True,
+                    )
+                )
+                session.commit()
+
+                return {
+                    "id": new_id,
+                    "name": (old.name + " (recovered)")[:MAX_NAME_LEN],
+                    "environment": environment,
+                    "key": raw_key,
+                    "key_prefix": key_prefix,
+                    "status": "ACTIVE",
+                    "created_at": now.isoformat(),
+                    "recovered_from": key_id,
+                    "usage_preserved": True,
+                }, "OK"
+        except IntegrityError as exc:
+            # A concurrent recovery won the lineage race (or a 2^-256 hash
+            # collision): retry; the next attempt sees the existing row and
+            # returns KEY_ALREADY_RECOVERED.
+            last_error = exc
+        except ApiKeyStoreError:
+            raise
+        except Exception as exc:
+            raise ApiKeyStoreError("key recovery failed") from exc
+
+    raise ApiKeyStoreError("key recovery failed after retries") from last_error
 
 
 # ---------------------------------------------------------------------------

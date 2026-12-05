@@ -44,7 +44,8 @@ cd "$HOME"
 git clone https://github.com/pawarpranay2010-sketch/financial-timeline-engine-v0.git platrixa
 cd platrixa
 
-# 2. Put the tenant key in the protected file (paste it at the prompt; it is
+# 2. Put the WORKER CREDENTIAL ('<tenant_id>:<secret>', issued by the owner
+#    plane) in the protected file (paste it at the prompt; it is
 #    never echoed into shell history by this form).
 mkdir -p "$HOME/.platrixa"
 read -r -s -p "tenant API key: " KEY; printf '%s' "$KEY" > "$HOME/.platrixa/worker.key"; unset KEY

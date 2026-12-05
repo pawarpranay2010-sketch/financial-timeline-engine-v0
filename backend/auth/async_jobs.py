@@ -1225,12 +1225,13 @@ def create_job(
 def get_job(tenant_id: str, job_id: str, visitor_id: Optional[str] = None) -> Optional[JobRecord]:
     """Tenant-scoped job read with visitor ownership enforcement.
 
-    Website visitors require ALL THREE conditions:
-      tenant_id = authenticated_website_tenant
-      owner_type = 'website_visitor'
-      visitor_id = authenticated_visitor_id
+    Tenant scoping is ALWAYS enforced. Visitor scoping narrows a
+    visitor-scoped caller to its own visitor rows plus the tenant's
+    non-visitor rows; it never crosses a tenant and never crosses visitors.
 
-    Developer and legacy jobs are excluded by these predicates.
+    A caller with no visitor scope (a developer/owner credential) reads every
+    row of its own tenant, which is what makes a job retrievable after the
+    website edge re-mints a visitor identity.
     """
     if visitor_id is None:
         visitor_id = current_visitor_scope()
@@ -1247,15 +1248,27 @@ def get_job(tenant_id: str, job_id: str, visitor_id: Optional[str] = None) -> Op
             conditions = ["tenant_id = :t AND job_id = :j"]
             params: dict[str, str] = {"t": tenant_id, "j": job_id}
 
-            # Website visitor ownership enforcement
+            # Ownership enforcement (A1 fix — see below).
+            #
+            # A VISITOR-scoped read may see its own visitor rows AND the
+            # tenant's non-visitor rows (a job the same tenant created through
+            # the API). It must never see another visitor's row.
+            #
+            # A TENANT-credential read (no visitor scope) is the tenant's own
+            # authority and sees every row of that tenant — never another
+            # tenant's, which `tenant_id = :t` still enforces.
+            #
+            # THE DEFECT THIS FIXES: the predicate used to require
+            # `owner_type = 'website_visitor'` for ANY visitor-scoped read. A
+            # job created through the API (owner_type='developer_client',
+            # visitor_id NULL) therefore became invisible — a 404 — to the very
+            # tenant that had just been charged a 202, as soon as it was read
+            # through the website surface (which binds a visitor scope on every
+            # request). Same tenant, same key, job invisible: the reported
+            # "202 then 404".
             if visitor_id is not None:
-                conditions.append("owner_type = 'website_visitor'")
-                conditions.append("visitor_id = :v")
+                conditions.append("(owner_type <> 'website_visitor' OR visitor_id = :v)")
                 params["v"] = visitor_id
-            else:
-                # When visitor_id is None (e.g. developer API client),
-                # only enforce tenant scoping (no visitor filter)
-                pass
 
             query = "SELECT " + _JOB_COLUMNS + " FROM platrixa_async_jobs WHERE " + " AND ".join(conditions)
             row = session.execute(text(query), params).mappings().first()
@@ -1270,12 +1283,13 @@ def get_job(tenant_id: str, job_id: str, visitor_id: Optional[str] = None) -> Op
 def get_result_record(tenant_id: str, result_id: str, visitor_id: Optional[str] = None) -> Optional[JobRecord]:
     """Tenant-scoped result lookup with visitor ownership enforcement.
 
-    Website visitors require ALL THREE conditions:
-      tenant_id = authenticated_website_tenant
-      owner_type = 'website_visitor'
-      visitor_id = authenticated_visitor_id
+    Tenant scoping is ALWAYS enforced. Visitor scoping narrows a
+    visitor-scoped caller to its own visitor rows plus the tenant's
+    non-visitor rows; it never crosses a tenant and never crosses visitors.
 
-    Developer and legacy jobs are excluded by these predicates.
+    A caller with no visitor scope (a developer/owner credential) reads every
+    row of its own tenant, which is what makes a job retrievable after the
+    website edge re-mints a visitor identity.
     """
     if visitor_id is None:
         visitor_id = current_visitor_scope()
@@ -1292,15 +1306,27 @@ def get_result_record(tenant_id: str, result_id: str, visitor_id: Optional[str] 
             conditions = ["tenant_id = :t AND result_id = :r"]
             params: dict[str, str] = {"t": tenant_id, "r": result_id}
 
-            # Website visitor ownership enforcement
+            # Ownership enforcement (A1 fix — see below).
+            #
+            # A VISITOR-scoped read may see its own visitor rows AND the
+            # tenant's non-visitor rows (a job the same tenant created through
+            # the API). It must never see another visitor's row.
+            #
+            # A TENANT-credential read (no visitor scope) is the tenant's own
+            # authority and sees every row of that tenant — never another
+            # tenant's, which `tenant_id = :t` still enforces.
+            #
+            # THE DEFECT THIS FIXES: the predicate used to require
+            # `owner_type = 'website_visitor'` for ANY visitor-scoped read. A
+            # job created through the API (owner_type='developer_client',
+            # visitor_id NULL) therefore became invisible — a 404 — to the very
+            # tenant that had just been charged a 202, as soon as it was read
+            # through the website surface (which binds a visitor scope on every
+            # request). Same tenant, same key, job invisible: the reported
+            # "202 then 404".
             if visitor_id is not None:
-                conditions.append("owner_type = 'website_visitor'")
-                conditions.append("visitor_id = :v")
+                conditions.append("(owner_type <> 'website_visitor' OR visitor_id = :v)")
                 params["v"] = visitor_id
-            else:
-                # When visitor_id is None (e.g. developer API client),
-                # only enforce tenant scoping (no visitor filter)
-                pass
 
             query = "SELECT " + _JOB_COLUMNS + " FROM platrixa_async_jobs WHERE " + " AND ".join(conditions)
             row = session.execute(text(query), params).mappings().first()
@@ -1321,7 +1347,8 @@ def get_job_request_json(
     ``request_json`` into ``_JOB_COLUMNS``: a document job's payload can be
     ~16 MiB of base64, and every status read must not have to carry it.
 
-    Website visitors are restricted to their own ``website_visitor`` rows.
+    Visitor-scoped callers are restricted to their own ``website_visitor``
+    rows plus the tenant's non-visitor rows (same rule as :func:`get_job`).
     """
     if visitor_id is None:
         visitor_id = current_visitor_scope()
@@ -1340,7 +1367,10 @@ def get_job_request_json(
                     "SELECT request_json FROM platrixa_async_jobs "
                     "WHERE tenant_id = :t AND job_id = :j"
                     + (
-                        " AND owner_type = 'website_visitor' AND visitor_id = :v"
+                        # Same ownership rule as get_job/get_result_record:
+                        # the visitor's own rows plus the tenant's non-visitor
+                        # rows, never another visitor's job.
+                        " AND (owner_type <> 'website_visitor' OR visitor_id = :v)"
                         if visitor_id is not None
                         else ""
                     )

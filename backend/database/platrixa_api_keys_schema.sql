@@ -41,6 +41,20 @@ CREATE INDEX IF NOT EXISTS idx_platrixa_api_keys_tenant
 CREATE INDEX IF NOT EXISTS idx_platrixa_api_keys_tenant_created
     ON platrixa_api_keys (tenant_id, created_at DESC, id DESC);
 
+-- Key recovery lineage (idempotent, additive migration).
+--
+-- A lost secret is never re-readable: only its hash was stored. Recovery issues
+-- ONE replacement credential and records the lineage here. The partial UNIQUE
+-- index makes recovery idempotent at the database level, so two concurrent
+-- recovery requests (or a replayed one) can only ever create ONE replacement.
+-- Existing rows get NULL, which means "not a recovery" — no data is rewritten.
+ALTER TABLE platrixa_api_keys
+    ADD COLUMN IF NOT EXISTS replaces_key_id VARCHAR(36) NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_platrixa_api_keys_recovery
+    ON platrixa_api_keys (tenant_id, replaces_key_id)
+    WHERE replaces_key_id IS NOT NULL;
+
 -- Data integrity: hash format, closed status/environment vocabularies,
 -- and revocation consistency (ACTIVE ⇔ no revoked_at).
 DO $$

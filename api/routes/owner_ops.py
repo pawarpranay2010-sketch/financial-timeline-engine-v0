@@ -36,8 +36,13 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
-from api.routes.developer_keys import _authorize, _store_error_response
+from api.routes.developer_keys import (
+    _authorize,
+    _error_response,
+    _store_error_response,
+)
 
 logger = logging.getLogger("platrixa.api")
 
@@ -355,3 +360,254 @@ def usage_report(
             "queue": summary,
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Worker credentials (owner plane) — issue / list / revoke
+#
+# The device worker authenticates with its OWN credential, never a customer key
+# (see backend/auth/worker_credentials.py and the worker guard in
+# api/routes/inference_api.py). This is the only place one can be created or
+# revoked, and it requires the management credential.
+#
+# The raw credential is returned EXACTLY ONCE, at issue time. It is never
+# logged, never listed and never stored in recoverable form (only its SHA-256
+# digest is persisted), so a lost worker credential is replaced, not recovered.
+# ---------------------------------------------------------------------------
+
+
+class WorkerCredentialIssueRequest(BaseModel):
+    tenant_id: str = Field(
+        ...,
+        description="Tenant the worker may operate. Server-derived scope: the worker cannot choose another.",
+    )
+    label: str = Field(default="", max_length=120, description="Operator label (never a secret)")
+
+
+@router.post(
+    "/worker-credentials",
+    status_code=201,
+    responses={
+        400: {"description": "Invalid tenant id or label"},
+        403: {"description": "Management authorization failed"},
+        404: {"description": "TENANT_NOT_FOUND — no such tenant in the key registry"},
+        503: {"description": "Store unavailable (fail closed)"},
+    },
+)
+def issue_worker_credential(request: Request, payload: WorkerCredentialIssueRequest):
+    """Issue ONE worker credential bound to ``tenant_id``. Secret revealed once."""
+    from backend.auth import api_keys as key_store
+    from backend.auth import worker_credentials
+
+    _authorize(request)
+
+    tenant = worker_credentials.validate_tenant_id(payload.tenant_id)
+    if tenant is None:
+        return _error_response(
+            400,
+            "TENANT_ID_INVALID",
+            "tenant_id must match " + worker_credentials.TENANT_ID_PATTERN,
+            request.headers.get("x-request-id"),
+        )
+    try:
+        known = key_store.tenant_exists(tenant)
+    except key_store.ApiKeyStoreError:
+        return _store_error_response(request)
+    if not known:
+        return _error_response(
+            404,
+            "TENANT_NOT_FOUND",
+            "no such tenant; provision the tenant before issuing a worker credential",
+            request.headers.get("x-request-id"),
+        )
+
+    try:
+        issued = worker_credentials.issue_credential(tenant, payload.label)
+    except worker_credentials.WorkerCredentialError as exc:
+        return _error_response(
+            400, "WORKER_CREDENTIAL_INVALID", str(exc), request.headers.get("x-request-id")
+        )
+    except worker_credentials.WorkerCredentialStoreUnavailableError:
+        return _store_error_response(request)
+
+    return JSONResponse(
+        status_code=201,
+        content={
+            "api_version": API_VERSION,
+            "credential": issued,
+            "reveal": (
+                "returned exactly once; place it in the worker's PLATRIXA_WORKER_SERVICE_KEY "
+                "(format <tenant_id>:<secret>). It cannot be retrieved again."
+            ),
+        },
+    )
+
+
+@router.get(
+    "/worker-credentials",
+    responses={
+        403: {"description": "Management authorization failed"},
+        503: {"description": "Store unavailable (fail closed)"},
+    },
+)
+def list_worker_credentials(
+    request: Request,
+    tenant_id: str,
+    x_platrixa_management_token: Optional[str] = Header(default=None),
+):
+    """Masked worker-credential metadata for one tenant. No secret material."""
+    from backend.auth import worker_credentials
+
+    _authorize(request)
+    try:
+        credentials = worker_credentials.list_credentials(tenant_id)
+    except worker_credentials.WorkerCredentialError:
+        return _error_response(
+            400, "TENANT_ID_INVALID", "tenant_id is invalid", request.headers.get("x-request-id")
+        )
+    except worker_credentials.WorkerCredentialStoreUnavailableError:
+        return _store_error_response(request)
+    return {"api_version": API_VERSION, "credentials": credentials}
+
+
+@router.post(
+    "/worker-credentials/{credential_id}/revoke",
+    responses={
+        403: {"description": "Management authorization failed"},
+        404: {"description": "No such credential for that tenant"},
+        503: {"description": "Store unavailable (fail closed)"},
+    },
+)
+def revoke_worker_credential(
+    request: Request,
+    credential_id: str,
+    tenant_id: str,
+    x_platrixa_management_token: Optional[str] = Header(default=None),
+):
+    """Revoke ONE worker credential. Takes effect at commit; idempotent."""
+    from backend.auth import worker_credentials
+
+    _authorize(request)
+    try:
+        view = worker_credentials.revoke_credential(tenant_id, credential_id)
+    except worker_credentials.WorkerCredentialError:
+        return _error_response(
+            400, "TENANT_ID_INVALID", "tenant_id is invalid", request.headers.get("x-request-id")
+        )
+    except worker_credentials.WorkerCredentialStoreUnavailableError:
+        return _store_error_response(request)
+    if view is None:
+        return _error_response(
+            404,
+            "WORKER_CREDENTIAL_NOT_FOUND",
+            "no such worker credential for this tenant",
+            request.headers.get("x-request-id"),
+        )
+    return {"api_version": API_VERSION, "credential": view}
+
+
+# ---------------------------------------------------------------------------
+# Quota adjustment (owner plane) — atomic, audited, usage-preserving
+# ---------------------------------------------------------------------------
+
+
+class QuotaAdjustmentRequest(BaseModel):
+    monthly_limit: Optional[int] = Field(
+        default=None, ge=0, le=1_000_000, description="Admitted jobs per month (tenant-wide)"
+    )
+    monthly_transaction_limit: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=1_000_000,
+        description="Admitted accounting transactions per month",
+    )
+
+
+@router.patch(
+    "/tenants/{tenant_id}/quotas",
+    responses={
+        400: {"description": "Invalid limit or no limit supplied"},
+        403: {"description": "Management authorization failed"},
+        404: {"description": "No such tenant"},
+        503: {"description": "Store unavailable (fail closed)"},
+    },
+)
+async def adjust_tenant_quotas(request: Request, tenant_id: str):
+    """Adjust one tenant's job and/or transaction ceiling — one transaction.
+
+    Usage is preserved (only the ceiling moves), both meters change together,
+    and every adjustment writes an audit row in the same commit.
+    """
+    from backend.auth import quota_admin
+
+    owner_tenant = _authorize(request)
+    try:
+        body = await request.json()
+    except Exception:
+        return _error_response(
+            400, "REQUEST_MALFORMED", "request body could not be parsed as JSON",
+            request.headers.get("x-request-id"),
+        )
+    if not isinstance(body, dict):
+        return _error_response(
+            400, "REQUEST_MALFORMED", "request body must be a JSON object",
+            request.headers.get("x-request-id"),
+        )
+    try:
+        payload = QuotaAdjustmentRequest(**body)
+    except Exception:
+        return _error_response(
+            400,
+            "QUOTA_ADJUSTMENT_INVALID",
+            "monthly_limit / monthly_transaction_limit must be integers between 0 and 1000000",
+            request.headers.get("x-request-id"),
+        )
+
+    try:
+        result = quota_admin.set_tenant_quotas(
+            tenant_id,
+            monthly_limit=payload.monthly_limit,
+            monthly_transaction_limit=payload.monthly_transaction_limit,
+            actor=owner_tenant,
+        )
+    except quota_admin.QuotaTargetNotFoundError:
+        return _error_response(
+            404, "TENANT_NOT_FOUND", "no such tenant", request.headers.get("x-request-id")
+        )
+    except quota_admin.QuotaAdjustmentError as exc:
+        return _error_response(
+            400, "QUOTA_ADJUSTMENT_INVALID", str(exc), request.headers.get("x-request-id")
+        )
+    except quota_admin.QuotaStoreUnavailableError:
+        return _store_error_response(request)
+
+    return {"api_version": API_VERSION, **result}
+
+
+@router.get(
+    "/tenants/{tenant_id}/quotas/adjustments",
+    responses={
+        400: {"description": "Invalid tenant id"},
+        403: {"description": "Management authorization failed"},
+        503: {"description": "Store unavailable (fail closed)"},
+    },
+)
+def list_quota_adjustments(
+    request: Request,
+    tenant_id: str,
+    limit: int = 50,
+    x_platrixa_management_token: Optional[str] = Header(default=None),
+):
+    """The owner-visible audit trail of quota changes for one tenant."""
+    from backend.auth import quota_admin
+
+    _authorize(request)
+    try:
+        adjustments = quota_admin.list_adjustments(tenant_id, limit)
+    except quota_admin.QuotaAdjustmentError:
+        return _error_response(
+            400, "TENANT_ID_INVALID", "tenant_id is invalid", request.headers.get("x-request-id")
+        )
+    except quota_admin.QuotaStoreUnavailableError:
+        return _store_error_response(request)
+    return {"api_version": API_VERSION, "tenant_id": tenant_id, "adjustments": adjustments}

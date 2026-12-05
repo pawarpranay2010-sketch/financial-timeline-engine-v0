@@ -83,7 +83,7 @@ from api.schemas import DeveloperJobAcceptedResponse, KernelProcessRequest
 from backend.auth import admission as admission_boundary
 from backend.auth import async_jobs, batch_jobs, transaction_quota
 from backend.auth import idempotency as idempotency_store
-from backend.auth import queue_capacity
+from backend.auth import queue_capacity, worker_credentials
 
 # NOTE: `backend.model_provider.local_bridge` (and therefore
 # `backend.model_provider.remote_hf`, `requests`, …) is imported INSIDE the
@@ -132,6 +132,64 @@ def _tenant_api_key_guard(request: Request) -> None:
     reason, _adm = admission_boundary.authenticate_only(provided)
     if reason != admission_boundary.ADMIT_OK:
         raise _gate_http_exception(reason)
+
+
+# ---------------------------------------------------------------------------
+# Worker authentication — a SEPARATE credential class (M3)
+# ---------------------------------------------------------------------------
+#
+# Worker routes authenticate with the dedicated worker credential issued by the
+# owner plane (backend/auth/worker_credentials.py), NOT with a customer tenant
+# key. The credential is "<tenant_id>:<secret>", the secret is compared against
+# its stored SHA-256 digest in constant time, and the tenant scope comes from
+# the matched stored row — never from a header, body or path segment.
+#
+# Deny by default: an unconfigured store, an absent credential, a malformed
+# credential, an unknown secret and a revoked credential are ALL 401/503. There
+# is no customer-key fallback and no anonymous worker mode. A customer key is
+# not in the worker registry, so it cannot reach these routes; a worker
+# credential is not in the customer registry, so it cannot reach customer ones.
+
+WORKER_CREDENTIAL_HEADER = "x-platrixa-api-key"
+
+
+def _worker_api_key_guard(request: Request) -> None:
+    """Authenticate a WORKER caller with its dedicated credential."""
+    from fastapi import HTTPException
+
+    from api.routes.developer import _gate_http_exception
+
+    provided = request.headers.get(WORKER_CREDENTIAL_HEADER, "")
+    if not provided:
+        # Indistinguishable from a wrong credential at the HTTP boundary.
+        raise _gate_http_exception(admission_boundary.ADMIT_MISSING_KEY)
+    try:
+        credential = worker_credentials.authenticate(provided)
+    except worker_credentials.WorkerCredentialStoreUnavailableError:
+        # An unreachable store is an operational failure, not a verdict:
+        # fail closed with 503 so a worker retries instead of discarding work.
+        raise HTTPException(
+            status_code=503,
+            detail="WORKER_CREDENTIAL_STORE_UNAVAILABLE",
+            headers={"X-Platrixa-Error": "WORKER_CREDENTIAL_STORE_UNAVAILABLE"},
+        )
+    if credential is None:
+        raise _gate_http_exception(admission_boundary.ADMIT_MISSING_KEY)
+    # Published ONLY after a successful match; the handler reads it from here.
+    request.state.worker_tenant_id = credential.tenant_id
+    request.state.worker_credential_id = credential.credential_id
+
+
+def _worker_tenant_scope(request: Request) -> Optional[str]:
+    """The tenant scope for a worker route — server-derived, never a header.
+
+    Set only by :func:`_worker_api_key_guard`. An absent value means the
+    request was never authorised, so the handler must fail closed.
+    """
+    tenant = getattr(request.state, "worker_tenant_id", None)
+    if isinstance(tenant, str) and tenant:
+        return tenant
+    return None
 
 
 def _enforce_tenant_rate_limit(tenant: str):
@@ -564,7 +622,7 @@ async def create_inference_job(request: Request) -> JSONResponse:
 
 @router.post(
     "/v1/worker/jobs/claim",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "One claimed job with its lease, or an explicit no-work response."},
         503: {"description": "ASYNC_UNAVAILABLE — store down (fail closed) or not configured."},
@@ -602,7 +660,7 @@ async def claim_inference_job(request: Request) -> JSONResponse:
     if not async_jobs.async_configured():
         return _async_not_ready("ASYNC_NOT_CONFIGURED", None, "this deployment has no durable async store configured")
 
-    tenant = _resolve_idempotency_tenant(request)
+    tenant = _worker_tenant_scope(request)
     if tenant is None:
         return _async_not_ready("ASYNC_UNAVAILABLE", None, "async store unavailable")
 
@@ -771,7 +829,7 @@ async def claim_inference_job(request: Request) -> JSONResponse:
 
 @router.post(
     "/v1/worker/jobs/{job_id}/lease",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "Lease renewed for the current owner/generation."},
         404: {"description": "JOB_NOT_FOUND — no such inference job for this tenant (non-disclosing)."},
@@ -802,7 +860,7 @@ async def renew_inference_lease(job_id: str, request: Request) -> JSONResponse:
         return _error_response(400, "REQUEST_MALFORMED", "lease proof requires owner and generation", request_id=None)
     owner, generation = proof
 
-    tenant = _resolve_idempotency_tenant(request)
+    tenant = _worker_tenant_scope(request)
     if tenant is None:
         return _async_not_ready("ASYNC_UNAVAILABLE", None, "async store unavailable")
 
@@ -869,7 +927,7 @@ async def renew_inference_lease(job_id: str, request: Request) -> JSONResponse:
 
 @router.post(
     "/v1/worker/jobs/{job_id}/result",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "The authoritative 5D envelope (engine terminal state verbatim)."},
         400: {"description": "Malformed submission (missing lease proof / bridge_body)."},
@@ -971,7 +1029,7 @@ async def submit_inference_result(job_id: str, request: Request) -> JSONResponse
         return _error_response(400, "REQUEST_MALFORMED", "lease proof requires owner and generation", request_id=rid)
     owner, generation = proof
 
-    tenant = _resolve_idempotency_tenant(request)
+    tenant = _worker_tenant_scope(request)
     if tenant is None:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
 
@@ -1172,7 +1230,7 @@ MAX_FAILURE_MESSAGE_CHARS = 200
 
 @router.post(
     "/v1/worker/jobs/{job_id}/failure",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "The failure was recorded; the job is RETRY_WAIT (budget left) or FAILED (terminal)."},
         400: {"description": "Malformed report (missing lease proof, or an unsupported failure code)."},
@@ -1281,7 +1339,7 @@ async def report_inference_failure(job_id: str, request: Request) -> JSONRespons
     # and stored only inside the error envelope (never in a result).
     message = " ".join(str(raw_message or "").split())[:MAX_FAILURE_MESSAGE_CHARS]
 
-    tenant = _resolve_idempotency_tenant(request)
+    tenant = _worker_tenant_scope(request)
     if tenant is None:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
 
@@ -1380,7 +1438,7 @@ async def report_inference_failure(job_id: str, request: Request) -> JSONRespons
 
 @router.post(
     "/v1/worker/jobs/{job_id}/release",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "The claim was returned to the queue (attempt budget refunded), or the job was already final."},
         400: {"description": "Malformed release request (missing lease proof or unsupported reason)."},
@@ -1425,7 +1483,7 @@ async def release_inference_claim(job_id: str, request: Request) -> JSONResponse
             request_id=rid,
         )
 
-    tenant = _resolve_idempotency_tenant(request)
+    tenant = _worker_tenant_scope(request)
     if tenant is None:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
 
@@ -2035,7 +2093,7 @@ def _ordered_state_response(
 
 @router.post(
     "/v1/worker/jobs/{job_id}/transactions/{transaction_id}/result",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "The transaction's outcome, plus the approved state for the next transaction (or the finalized batch envelope)."},
         400: {"description": "Malformed submission, unknown transaction, or an ordered batch used the wrong route."},
@@ -2081,7 +2139,7 @@ async def submit_batch_transaction_result(
         return _error_response(400, "REQUEST_MALFORMED", "lease proof requires owner and generation", request_id=rid)
     owner, generation = proof
 
-    tenant = _resolve_idempotency_tenant(request)
+    tenant = _worker_tenant_scope(request)
     if tenant is None:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
 
