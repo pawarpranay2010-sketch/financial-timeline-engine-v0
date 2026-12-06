@@ -551,6 +551,9 @@ async def create_inference_job(request: Request) -> JSONResponse:
         if idem_key:
             idempotency_store.release(idem_key, tenant)
         _release_transaction_units(tenant, transaction_units)
+        # The job row was never created, so the reserved job unit is refunded:
+        # a queue-full refusal is documented to charge nothing.
+        admission_boundary.refund_units(provided, adm)
         _log("/v1/inference-jobs", request_id=rid, status=None,
              duration_ms=int((time.perf_counter() - started) * 1000), error=exc.code)
         return _async_not_ready(exc.code, rid, "pending queue capacity exhausted; retry later")
@@ -558,6 +561,7 @@ async def create_inference_job(request: Request) -> JSONResponse:
         if idem_key:
             idempotency_store.release(idem_key, tenant)
         _release_transaction_units(tenant, transaction_units)
+        admission_boundary.refund_units(provided, adm)
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable; request not admitted")
 
     # NOTE: the in-process document worker is deliberately NOT started here.

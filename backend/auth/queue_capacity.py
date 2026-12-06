@@ -289,6 +289,19 @@ def check_admission(session: Any, tenant_id: str) -> Tuple[int, int]:
     transaction is expected to roll back on the exception, so a rejected
     admission reserves nothing.
     """
+    from sqlalchemy import text
+
+    # Take the WRITE lock on the job table BEFORE reading it. The count below
+    # reads with AccessShare and the admission INSERT that follows needs
+    # RowExclusive; if a schema bootstrap (or an online migration) queues for
+    # AccessExclusive in between, the upgrade deadlocks — PostgreSQL reports
+    # "deadlock detected" and the admission fails closed with a 503 that has
+    # nothing to do with the request. Taking the same lock the insert needs,
+    # first, removes the upgrade from the path. It is the identical lock the
+    # transaction was going to take moments later, so nothing is serialized
+    # that was not already serialized by the admission lock above.
+    session.execute(text("LOCK TABLE platrixa_async_jobs IN ROW EXCLUSIVE MODE"))
+
     global_limit, per_tenant_limit = limits()
     global_pending, tenant_pending = pending_counts(session, tenant_id)
 

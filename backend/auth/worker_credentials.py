@@ -196,9 +196,12 @@ def _ensure_schema() -> None:
         if url in _schema_ensured:
             return
         try:
+            from backend.auth.schema_gate import lock_schema_bootstrap
+
             SessionLocal = _session_factory()
             with SessionLocal() as session:
                 with session.begin():
+                    lock_schema_bootstrap(session)
                     session.execute(text(_DDL))
         except WorkerCredentialStoreUnavailableError:
             raise

@@ -14,12 +14,32 @@ forwards them and can never create or upgrade a state.
 
 | Header | Required | Notes |
 | --- | --- | --- |
-| `X-Platrixa-API-Key` | yes | Tenant credential. Server-derived tenant scope; never logged or echoed. |
+| `X-Platrixa-API-Key` | yes | A **customer tenant key** on developer routes, or a **worker credential** on worker routes (see §1.1). Server-derived tenant scope; never logged or echoed. |
+| `X-Platrixa-Management-Token` | owner routes only | The owner-plane credential. Never a developer key; bound server-side to one tenant. |
 | `Idempotency-Key` | no | Creation requests only. 16–200 characters from `A-Za-z0-9._~-`. |
 | `X-Request-Id` | no | Correlation id echoed in the response / logs (bounded). |
 
-A missing/invalid/revoked key is refused before any handler runs. A caller can
-never supply a tenant id.
+A missing/invalid/revoked credential is refused before any handler runs. A
+caller can never supply a tenant id.
+
+### 1.1 Two data-plane credential classes (never interchangeable)
+
+Both are transported in `X-Platrixa-API-Key`; the **credential class** decides
+which routes accept them.
+
+| Class | Format | Accepted on | Stored as |
+| --- | --- | --- | --- |
+| Customer tenant key | `plx_<env>_…` | developer routes (`/v1/inference-jobs`, `/v1/jobs`, `/v1/results`, `/v1/process`, `/v1/ready`, `/v1/usage`) | SHA-256 digest in `platrixa_api_keys` |
+| Worker credential | `<tenant_id>:<secret>` (exactly one `:`; secret 16–256 printable ASCII, no whitespace) | worker routes (`/v1/worker/jobs/*`) only | SHA-256 digest in `platrixa_worker_credentials` |
+
+There is **no fallback**: a customer key is not in the worker registry (401 on
+worker routes) and a worker credential is not in the customer registry (401 on
+developer routes). Worker routes have no anonymous or development mode, and a
+revoked worker credential stops authenticating at commit.
+
+`X-Platrixa-Management-Token` is a third, separate plane: it authorizes the
+`/v1/developer/*` management routes and the `/v1/owner/*` routes, and a
+developer key presented there is `403`.
 
 ---
 
@@ -38,7 +58,7 @@ never supply a tenant id.
 | `POST` | `/v1/process` | Synchronous single transaction (unchanged pre-batch contract). |
 | `GET` | `/v1/ready` | Admission readiness. |
 
-### Device worker (tenant key; operated by the phone, not by developers)
+### Device worker (dedicated worker credential — never a customer key)
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -49,6 +69,11 @@ never supply a tenant id.
 | `POST` | `/v1/worker/jobs/{job_id}/failure` | Report that this generation produced no submittable candidate. |
 | `POST` | `/v1/worker/jobs/{job_id}/release` | Return the claim to the queue because the device slot was busy (attempt budget refunded). |
 
+The worker authenticates with `X-Platrixa-API-Key: <tenant_id>:<secret>`, a
+credential issued by the owner plane (§2.2). Its tenant scope is derived from
+the stored credential row, never from a header, body or path. Issuing,
+listing, revoking and replacing it is owner-plane work; see §10.
+
 ### Owner (management token, never a developer key)
 
 | Method | Path | Purpose |
@@ -57,8 +82,162 @@ never supply a tenant id.
 | `GET` | `/v1/developer/api-keys` | List masked keys. |
 | `POST` | `/v1/developer/api-keys/{key_id}/rotate` | Rotate a key (new raw key shown once). |
 | `POST` | `/v1/developer/tenants/{tenant_id}/keys/{key_id}/revoke` | Revoke a tenant key. |
+| `POST` | `/v1/developer/api-keys/{key_id}/recover` | Recovery in the management tenant's scope: replace a lost key, reveal the new secret once (§2.1). |
+| `POST` | `/v1/developer/tenants/{tenant_id}/keys/{key_id}/recover` | Same, naming the tenant explicitly (§2.1). |
+| `POST` | `/v1/owner/worker-credentials` | Issue one worker credential for a tenant; secret shown once (§2.2). |
+| `GET` | `/v1/owner/worker-credentials?tenant_id=…` | List masked worker-credential metadata (§2.2). |
+| `POST` | `/v1/owner/worker-credentials/{credential_id}/revoke?tenant_id=…` | Revoke one worker credential (§2.2). |
+| `PATCH` | `/v1/owner/tenants/{tenant_id}/quotas` | Atomically adjust both quota meters (§2.3). |
+| `GET` | `/v1/owner/tenants/{tenant_id}/quotas/adjustments` | Audit trail of quota changes (§2.3). |
 | `GET` | `/v1/owner/queue/status` | Queue depth, reconciliation, lease-derived workers. |
 | `GET` | `/v1/owner/usage` | Per-tenant jobs, transactions, quotas, throttling events. |
+
+### 2.1 Key recovery — `POST /v1/developer/…/recover`
+
+Two paths, one implementation:
+
+- `POST /v1/developer/api-keys/{key_id}/recover` — scoped to the management
+token's tenant. The caller never names a tenant.
+- `POST /v1/developer/tenants/{tenant_id}/keys/{key_id}/recover` — owner-scoped;
+  `tenant_id` must be a lowercase slug (3–64 chars) or `400 TENANT_ID_INVALID`.
+
+| Item | Value |
+| --- | --- |
+| Authentication | `X-Platrixa-Management-Token` |
+| Permission | Owner plane only. A developer key is `403`. |
+| Request body | none |
+| Success | `201` with the replacement credential, whose `key` field is shown **exactly once** |
+
+```json
+{
+  "id": "3f1c8e42-…",
+  "name": "acme-books primary (recovered)",
+  "environment": "test",
+  "key": "plx_test_EXAMPLE_ONLY_NOT_A_REAL_KEY",
+  "key_prefix": "plx_test_ab12",
+  "status": "ACTIVE",
+  "created_at": "2026-12-06T09:12:44+00:00",
+  "recovered_from": "8d2a4b90-…",
+  "usage_preserved": true
+}
+```
+
+Errors: `403` management authorization failed; `404 API_KEY_NOT_FOUND` (unknown
+key **or** another tenant's key — indistinguishable); `409
+API_KEY_ALREADY_RECOVERED` when this key already has a replacement (the body
+carries `replacement_key_id` and `recovered_from`, **never** a secret); `503`
+store unavailable (fail closed).
+
+Ownership and consequences:
+
+- a lost secret is never re-readable — only its SHA-256 digest was stored, so
+  recovery cannot reveal the original;
+- the lost key is revoked in the **same transaction** that creates the
+  replacement; a recovered key is never left active beside its successor;
+- the replacement inherits the tenant, environment and **monthly usage**
+  (`usage_preserved: true`): recovery is not a quota reset;
+- jobs, results and history are untouched (they are owned by `tenant_id`);
+- **idempotent by lineage**: repeated or concurrent recovery of the same key
+  produces exactly one replacement; every later call is the `409` above;
+- worker credentials are a separate registry and are unaffected until revoked.
+
+### 2.2 Worker credentials — issue / list / revoke
+
+**`POST /v1/owner/worker-credentials`** — issue one credential.
+
+| Item | Value |
+| --- | --- |
+| Authentication | `X-Platrixa-Management-Token` |
+| Permission | Owner plane only (`403` otherwise) |
+| Request | `{"tenant_id": "acme-books", "label": "pixel-7-termux"}` — `label` optional, ≤120 chars, never a secret |
+| Success | `201` |
+
+```json
+{
+  "api_version": "v1",
+  "credential": {
+    "credential_id": "c1d2e3f4-…",
+    "tenant_id": "acme-books",
+    "label": "pixel-7-termux",
+    "credential": "acme-books:EXAMPLE_ONLY_NOT_A_REAL_SECRET",
+    "created_at": "2026-12-06T09:20:01+00:00"
+  },
+  "reveal": "returned exactly once; place it in the worker's PLATRIXA_WORKER_SERVICE_KEY (format <tenant_id>:<secret>). It cannot be retrieved again."
+}
+```
+
+Errors: `400 WORKER_CREDENTIAL_INVALID` / `400 TENANT_ID_INVALID`;
+`404 TENANT_NOT_FOUND` (the tenant must exist in the key registry before a
+worker credential can be bound to it); `403`; `503`.
+
+**`GET /v1/owner/worker-credentials?tenant_id=…`** — masked metadata, no secret
+and no hash: `credential_id`, `tenant_id`, `label`, `created_at`, `revoked_at`,
+`last_used_at`, `revoked`. Errors: `400 TENANT_ID_INVALID`, `403`, `503`. There
+is no way to read a secret back.
+
+**`POST /v1/owner/worker-credentials/{credential_id}/revoke?tenant_id=…`** —
+revokes one credential and returns the same view. Idempotent (an already
+revoked credential returns its unchanged row). A credential id belonging to
+another tenant is `404 WORKER_CREDENTIAL_NOT_FOUND`, indistinguishable from a
+nonexistent one. Errors: `400 TENANT_ID_INVALID`, `403`, `404`, `503`.
+
+Ownership: every one of these routes is authorized by the management token and
+scoped by the `tenant_id` argument; a worker credential can never be issued for,
+listed under, or revoked through another tenant.
+
+### 2.3 Quota adjustment — `PATCH /v1/owner/tenants/{tenant_id}/quotas`
+
+| Item | Value |
+| --- | --- |
+| Authentication | `X-Platrixa-Management-Token` |
+| Permission | Owner plane only (`403` otherwise) |
+| Request | `{"monthly_limit": 250, "monthly_transaction_limit": 500}` — at least one field; integers `0…1,000,000` |
+| Success | `200` with the effective ceilings and the audit ids written |
+
+```json
+{
+  "api_version": "v1",
+  "tenant_id": "acme-books",
+  "adjusted_by": "owner-tenant",
+  "adjustments": [
+    {"field": "monthly_limit", "old_value": 100, "new_value": 250,
+     "quota_rows_updated": 1, "adjustment_id": "…", "actor": "owner-tenant"},
+    {"field": "monthly_transaction_limit", "old_value": 1000, "new_value": 500,
+     "adjustment_id": "…", "actor": "owner-tenant"}
+  ],
+  "job_quota": {"monthly_limit": 250, "credential_buckets": 1,
+                "usage_note": "job usage is counted per credential; the limit is tenant-wide"},
+  "transaction_quota": {"monthly_limit": 500, "used": 12,
+                        "usage_month": "2026-12", "remaining": 488}
+}
+```
+
+Errors: `400 QUOTA_ADJUSTMENT_INVALID` (negative, above 1,000,000, non-integer,
+booleans, or no field supplied); `404 TENANT_NOT_FOUND`; `409
+QUOTA_ROW_MISSING` — the tenant exists but has **no** job-quota row, so the job
+ceiling cannot be adjusted (its credential must be reprovisioned first); `403`;
+`503`.
+
+Guarantees:
+
+- **one transaction** updates both meters and appends the audit rows; there is
+  no window where only one meter moved and no audit row without its change;
+- **usage is preserved** — `used` / `current_month_usage` / `usage_month` are
+  never rewritten, and a bucket is never reset;
+- `0` is a legitimate value (pause admissions) and is not treated as "unset";
+- the job ceiling is tenant-wide; every one of the tenant's quota rows is
+  locked (`FOR UPDATE`) and moved together, so concurrent adjustments cannot
+  interleave a stale read into the audit trail;
+- a `200` always means the change **committed**: if no row would be updated the
+  call fails (`409`/`503`) instead of reporting success;
+- the effective limit is read back inside the same transaction, and it is what
+  admission enforces on the next request — the response cannot promise a limit
+  the committed state does not apply.
+
+**`GET /v1/owner/tenants/{tenant_id}/quotas/adjustments?limit=50`** — the audit
+trail, newest first (`limit` clamped to 1–200): `adjustment_id`, `tenant_id`,
+`actor`, `field`, `old_value`, `new_value`, `created_at`. Read-only, consumes
+no quota. Errors: `400 TENANT_ID_INVALID`, `403`, `503`.
 
 ---
 
@@ -135,7 +314,7 @@ offending index, the limit, the caller's own duplicate ids).
   "api_version": "v1",
   "job_id": "job_...",
   "request_id": "req-1",
-  "status": "PROCESSING | RETRY_WAIT | COMPLETED | FAILED",
+  "status": "PROCESSING | RETRY_WAIT | FAILED | <engine status once a result exists>",
   "status_label": "...",
   "retryable": true,
   "reason_codes": [],
@@ -153,6 +332,13 @@ offending index, the limit, the caller's own duplicate ids).
 ```
 
 `batch` is present only for batch jobs. `RETRY_WAIT` is not a terminal verdict.
+
+A job whose result has been stored does **not** report `COMPLETED` here: it
+reports the engine's own terminal status (`VERIFIED`, `REVIEW_REQUIRED`,
+`UNSUPPORTED`, `INVALID_INPUT`), because completion is not a verdict. The
+stored job state is still `COMPLETED` (`GET /v1/jobs` shows it, and the
+`status=COMPLETED` filter matches it); `retryable` is `false` and the result
+envelope at `result_url` carries the same status.
 
 ### 4.1 Job history — `GET /v1/jobs`
 
@@ -327,7 +513,7 @@ A per-transaction envelope is available at `result_url`. `BLOCKED` and
 | Pending jobs (global) | 100 | `PLATRIXA_QUEUE_GLOBAL_LIMIT` |
 | Pending jobs (per tenant) | 10 | `PLATRIXA_QUEUE_PER_TENANT_LIMIT` |
 | Requests per tenant window | 120 / 60 s | `PLATRIXA_TENANT_RATE_LIMIT`, `PLATRIXA_TENANT_RATE_WINDOW_SECONDS` |
-| Monthly jobs per tenant | 100 (provisioning) | owner provisioning `monthly_limit` |
+| Monthly jobs per tenant | 100 (provisioning) | owner provisioning `monthly_limit`, or `PATCH /v1/owner/tenants/{tenant_id}/quotas` (§2.3) |
 | Monthly transactions per tenant | 1000 | `PLATRIXA_TENANT_TX_MONTHLY_LIMIT`, owner override |
 
 Two quota units are tracked independently: **jobs admitted** and
@@ -355,6 +541,18 @@ unit and N transaction units.
 
 - Results, jobs and per-transaction envelopes are tenant-scoped; a foreign id
   is the same non-disclosing `404` as a nonexistent one.
+- **Website surface ownership.** A request marked `x-platrixa-surface: website`
+  carries a signed visitor assertion; the proxy binds that visitor scope and it
+  cannot be supplied by a browser. A visitor-scoped read sees **its own visitor
+  rows plus the tenant's non-visitor rows** — a job the same tenant created
+  through the API is readable, and another visitor's job is `404`. Job listing
+  (`GET /v1/jobs`), job status, result retrieval and stored-payload reads all
+  use that one predicate, so a job can never be listed and then `404` (or the
+  reverse). A tenant credential with no visitor scope sees every row of its own
+  tenant and nothing else.
+- A visitor identity that is not a canonical UUID is refused at the edge
+  (`403 VISITOR_AUTH_REQUIRED`, reason `MALFORMED_VISITOR_ID`) before any store
+  access, instead of surfacing as a false `503`.
 - The owner plane requires `X-Platrixa-Management-Token`; a developer key is
   `403` there.
 - Errors use one envelope:
@@ -420,3 +618,128 @@ Limitations reported rather than hidden:
 - when transaction rows exceed the jobs' admitted transaction count (which the
   admission path cannot produce), the response says so instead of adjusting
   either figure.
+
+---
+
+## 10. Worker credential lifecycle (Android / Termux)
+
+### 10.1 Creation
+
+The owner issues a credential with `POST /v1/owner/worker-credentials` (§2.2)
+and receives `<tenant_id>:<secret>` **exactly once**. The server persists only
+`sha256(secret)`; the raw value cannot be listed, logged or recovered.
+
+```bash
+curl -sS -X POST https://api.example.com/v1/owner/worker-credentials \
+  -H "X-Platrixa-Management-Token: $PLATRIXA_MANAGEMENT_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"tenant_id":"acme-books","label":"pixel-7-termux"}'
+```
+
+### 10.2 Secure local storage on the device
+
+- Put the value in the worker's environment as `PLATRIXA_WORKER_SERVICE_KEY`
+  (see `device/termux/worker.env.example`), in a file readable only by the
+  Termux user: `chmod 600 ~/.platrixa/worker.env`.
+- Never place it in shell history, a command line argument, a screenshot, a
+  chat message or a Git repository. Do not echo it; do not log it.
+- The device stores the credential; it does not mint one. There is no
+  self-service issuance endpoint for the worker.
+
+### 10.3 Worker startup
+
+The worker reads `PLATRIXA_WORKER_SERVICE_KEY`, checks the format
+`<tenant_id>:<secret>` with exactly one `:`, and fails fast if it is absent or
+malformed — it must not start in a state where it would claim work it cannot
+submit. It then calls `POST /v1/worker/jobs/claim`; the tenant scope comes from
+the credential row on the server. A `200 NO_WORK` (with `retry_after_seconds`)
+means the queue is empty for this tenant: wait, do not spin.
+
+### 10.4 Credential failure behaviour
+
+| Condition | HTTP | Worker action |
+| --- | --- | --- |
+| No credential / malformed / unknown secret | `401` (indistinguishable) | Stop claiming; report a configuration error. Do **not** fall back to a customer key. |
+| Credential revoked | `401` | Stop; request a replacement credential from the owner. |
+| Credential store unavailable | `503 WORKER_CREDENTIAL_STORE_UNAVAILABLE` | Retry with backoff; this is an outage, not a verdict. |
+| Lease expired or lost | `409 LEASE_LOST` / `LEASE_EXPIRED` | Nothing was committed; re-claim the job. |
+
+A customer key on a worker route is always `401`, and a worker credential on a
+developer route is always `401`: neither class can substitute for the other.
+
+### 10.5 Revocation
+
+`POST /v1/owner/worker-credentials/{credential_id}/revoke?tenant_id=…` takes
+effect at commit: the lookup filters `revoked_at IS NULL`, so the very next
+request with that credential is `401`. Revocation is idempotent. It does not
+touch customer keys, jobs, results or usage.
+
+### 10.6 Losing a worker credential
+
+There is no recovery: the secret was never stored in recoverable form. Issue a
+new credential (§10.1), install it on the device, then revoke the lost one.
+Customer keys have their own recovery path (§2.1), which never affects worker
+credentials.
+
+### 10.7 Cutover from tenant keys, and rollback
+
+Before this candidate, the Android worker authenticated with a **customer
+tenant key**. After activation it must present a worker credential: a tenant key
+on `/v1/worker/jobs/*` is `401` from the first request after the deployment.
+
+Practical order (no production change is made by this document):
+
+1. Issue a worker credential for each tenant whose device runs work.
+2. Install it on the device, restart the worker, and confirm one claim succeeds.
+3. Keep the customer key only for the application's own developer calls.
+4. Revoke the old worker credential when the device no longer uses it.
+
+Rollback of the worker *binary* alone does not restore tenant-key access — the
+server decides. Rolling back to a build without worker-credential support does
+restore tenant-key authentication on worker routes, and any credential issued
+meanwhile simply stops being accepted; no job, result or usage row is affected
+either way. Jobs left `PROCESSING` by a stopped worker are reclaimable once
+their lease lapses.
+
+---
+
+## 11. Job lifecycle
+
+| Step | Who | Call | Result |
+| --- | --- | --- | --- |
+| 1. Submit | developer | `POST /v1/inference-jobs` | `202` + `job_id`, `result_id`; one job unit + N transaction units charged |
+| 2. Replay | developer | same request + same `Idempotency-Key` | `202`, same job, `Idempotent-Replayed: true`, nothing charged |
+| 3. Claim | worker | `POST /v1/worker/jobs/claim` | the job payload + lease (`owner`, `generation`) |
+| 4. Renew | worker | `POST /v1/worker/jobs/{job_id}/lease` | `200`, or `409 LEASE_LOST` if fenced out |
+| 5. Submit | worker | `POST /v1/worker/jobs/{job_id}/result` | kernel-validated envelope; job reaches a terminal state |
+| 6. Poll | developer | `GET /v1/jobs/{job_id}` | `COMPLETED` / `FAILED` / `RETRY_WAIT` (never a verdict — that is the result) |
+| 7. Read | developer | `GET /v1/results/{result_id}` | the authoritative kernel outcome (`VERIFIED` / `REVIEW_REQUIRED` / …) |
+
+Rules that hold on every step: the worker proves its lease (`owner` +
+`generation`) on commit, so a stale worker cannot overwrite a newer one; the
+kernel is the final authority and no model output can make a transaction
+`VERIFIED`; a duplicate result submission returns the stored envelope without
+re-running the kernel; and the server uses its own stored `raw_input`, never a
+client-supplied one.
+
+---
+
+## 12. Owner management and usage reporting
+
+Owner-plane operations, all with `X-Platrixa-Management-Token`:
+
+| Operation | Route |
+| --- | --- |
+| Provision a tenant | `POST /v1/developer/tenants` |
+| List / rotate / revoke customer keys | §2 tables |
+| Recover a lost customer key | §2.1 |
+| Issue / list / revoke worker credentials | §2.2 |
+| Adjust job and transaction ceilings | §2.3 |
+| Read the quota audit trail | §2.3 |
+| Queue depth and lease-derived workers | `GET /v1/owner/queue/status` |
+| Per-tenant usage and quota consumption | `GET /v1/owner/usage` |
+
+Usage is reported by `GET /v1/usage` (tenant key) and
+`GET /v1/owner/usage` (owner). The two meters — jobs and accounting
+transactions — are never interchangeable; §9 defines every field, what is
+charged, what a replay costs and which windows are used.

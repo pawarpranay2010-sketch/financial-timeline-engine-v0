@@ -211,7 +211,10 @@ def _session_factory():
         except Exception as exc:
             raise IdempotencyUnavailableError("idempotency store unavailable") from exc
         try:
+            from backend.auth.schema_gate import lock_schema_bootstrap
+
             with engine.begin() as conn:
+                lock_schema_bootstrap(conn)
                 conn.execute(text(_DDL))
         except Exception as exc:
             raise IdempotencyUnavailableError("idempotency store unavailable") from exc

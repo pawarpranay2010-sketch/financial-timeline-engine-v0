@@ -529,6 +529,7 @@ class QuotaAdjustmentRequest(BaseModel):
         400: {"description": "Invalid limit or no limit supplied"},
         403: {"description": "Management authorization failed"},
         404: {"description": "No such tenant"},
+        409: {"description": "QUOTA_ROW_MISSING — the tenant has no job quota row to adjust"},
         503: {"description": "Store unavailable (fail closed)"},
     },
 )
@@ -573,6 +574,12 @@ async def adjust_tenant_quotas(request: Request, tenant_id: str):
     except quota_admin.QuotaTargetNotFoundError:
         return _error_response(
             404, "TENANT_NOT_FOUND", "no such tenant", request.headers.get("x-request-id")
+        )
+    except quota_admin.QuotaRowMissingError as exc:
+        # Nothing was changed and nothing was audited: report the real reason
+        # instead of a 200 for a no-op.
+        return _error_response(
+            409, "QUOTA_ROW_MISSING", str(exc), request.headers.get("x-request-id")
         )
     except quota_admin.QuotaAdjustmentError as exc:
         return _error_response(

@@ -307,8 +307,11 @@ def _ensure_schema(engine) -> None:
     # database the first key creation therefore failed with
     # UndefinedTable: relation "platrixa_tenant_quotas" does not exist.
     # Both idempotent files are applied here, quota first.
+    from backend.auth.schema_gate import lock_schema_bootstrap
+
     ddl_dir = Path(__file__).resolve().parent.parent / "database"
     with engine.begin() as conn:
+        lock_schema_bootstrap(conn)
         for ddl_name in (
             "platrixa_tenant_quota_schema.sql",
             "platrixa_api_keys_schema.sql",

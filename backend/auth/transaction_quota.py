@@ -171,7 +171,10 @@ def ensure_schema_for_current_store() -> None:
     )
     engine = create_engine(ddl_url, future=True)
     try:
+        from backend.auth.schema_gate import lock_schema_bootstrap
+
         with engine.begin() as conn:
+            lock_schema_bootstrap(conn)
             conn.execute(text(_DDL))
     finally:
         try:

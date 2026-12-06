@@ -669,8 +669,14 @@ def _session_factory():
             else url
         )
         try:
+            from backend.auth.schema_gate import lock_schema_bootstrap
+
             engine = create_engine(ddl_url, future=True)
             with engine.begin() as conn:
+                # Serialize bootstrap across processes: the DDL is idempotent
+                # but takes real table locks, and concurrent bootstraps on a
+                # cold store can deadlock with each other.
+                lock_schema_bootstrap(conn)
                 conn.execute(text(_DDL))
                 for stmt in _MIGRATION_VISITOR_SCOPE:
                     conn.execute(text(stmt))

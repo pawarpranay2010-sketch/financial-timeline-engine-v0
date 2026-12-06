@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -69,6 +70,17 @@ class QuotaAdjustmentError(Exception):
 
 class QuotaTargetNotFoundError(QuotaAdjustmentError):
     """The named tenant does not exist (→ 404)."""
+
+
+class QuotaRowMissingError(QuotaAdjustmentError):
+    """The tenant exists but has no job-quota row to adjust (→ 409).
+
+    ``platrixa_tenant_quotas`` is keyed by ``api_key_hash``, so the ceiling is
+    stored per credential. A tenant with no row at all is one the admission
+    gate cannot meter; writing a row with no ``api_key_hash`` would be a limit
+    no credential ever reads. Reporting success there would be a lie, so the
+    adjustment is refused with an explicit error instead.
+    """
 
 
 class QuotaStoreUnavailableError(Exception):
@@ -109,6 +121,57 @@ def _ensure_schema(session) -> None:
     session.execute(text(_DDL))
 
 
+#: Store URLs whose DDL has already been applied by THIS process.
+_schema_ready: set = set()
+_schema_lock = threading.Lock()
+
+
+def _ensure_schema_once() -> None:
+    """Apply the audit-table DDL once per store URL, OUTSIDE any adjustment.
+
+    Deliberately not part of the adjustment transaction: the DDL is idempotent
+    but still takes table locks, and running it inside the same transaction as
+    the UPDATEs makes concurrent adjustments deadlock instead of queueing.
+    Bootstrap is also serialized cluster-wide by the schema gate.
+    """
+    from sqlalchemy import text
+
+    from backend.auth.gate import _metering_database_url
+    from backend.auth.schema_gate import lock_schema_bootstrap
+
+    url = (_metering_database_url() or "").strip()
+    if not url or url in _schema_ready:
+        return
+    with _schema_lock:
+        if url in _schema_ready:
+            return
+        from backend.auth import api_keys as key_store
+
+        SessionLocal = key_store._session_factory()
+        with SessionLocal() as session:
+            with session.begin():
+                lock_schema_bootstrap(session)
+                session.execute(text(_DDL))
+        _schema_ready.add(url)
+
+
+def reset_schema_cache() -> None:
+    """Test hook: forget which store URLs have had their DDL applied."""
+    with _schema_lock:
+        _schema_ready.clear()
+
+
+def ensure_schema() -> None:
+    """Public migration hook: create the audit table now.
+
+    The table is also created lazily on the first adjustment, so an untouched
+    deployment still works; calling this from the deployment migration step
+    makes the object visible to schema inspection, backups and monitoring
+    BEFORE the first owner adjustment.
+    """
+    _ensure_schema_once()
+
+
 def set_tenant_quotas(
     tenant_id: str,
     *,
@@ -145,6 +208,7 @@ def set_tenant_quotas(
 
         key_store._session_factory()
         transaction_quota.ensure_schema_for_current_store()
+        _ensure_schema_once()
         SessionLocal = key_store._session_factory()
     except Exception as exc:
         logger.warning("quota adjustment store unavailable: %s", type(exc).__name__)
@@ -154,8 +218,6 @@ def set_tenant_quotas(
     try:
         with SessionLocal() as session:
             with session.begin():
-                _ensure_schema(session)
-
                 exists = session.execute(
                     text("SELECT 1 FROM platrixa_api_keys WHERE tenant_id = :t LIMIT 1"),
                     {"t": tenant},
@@ -164,18 +226,30 @@ def set_tenant_quotas(
                     raise QuotaTargetNotFoundError("no such tenant")
 
                 if job_limit is not None:
-                    current_job = session.execute(
+                    # Lock every job-quota row for this tenant. The ceiling is
+                    # tenant-wide but the table is keyed per credential
+                    # (api_key_hash), so a tenant normally has one row per key
+                    # and all of them move together. FOR UPDATE is taken on the
+                    # ROWS (PostgreSQL refuses it on an aggregate), which
+                    # serialises concurrent adjustments so the audited
+                    # old_value is the value actually replaced.
+                    job_rows = session.execute(
                         text(
-                            "SELECT max(monthly_limit) AS limit "
-                            "FROM platrixa_tenant_quotas WHERE tenant_id = :t"
+                            "SELECT monthly_limit FROM platrixa_tenant_quotas "
+                            "WHERE tenant_id = :t FOR UPDATE"
                         ),
                         {"t": tenant},
-                    ).mappings().first()
-                    old_job = (
-                        int(current_job["limit"])
-                        if current_job is not None and current_job["limit"] is not None
-                        else None
-                    )
+                    ).scalars().all()
+                    if not job_rows:
+                        # The gate reads this table per credential. With no row
+                        # there is nothing to change and nothing admission would
+                        # honour: refuse instead of returning a 200 for a
+                        # no-op, and never write an audit row for it.
+                        raise QuotaRowMissingError(
+                            "tenant has no job quota row; the job limit cannot be "
+                            "adjusted until its credential is (re)provisioned"
+                        )
+                    old_job = max(int(value) for value in job_rows)
                     result = session.execute(
                         text(
                             "UPDATE platrixa_tenant_quotas SET monthly_limit = :l "
@@ -183,12 +257,20 @@ def set_tenant_quotas(
                         ),
                         {"l": int(job_limit), "t": tenant},
                     )
+                    updated = int(result.rowcount or 0)
+                    if updated != len(job_rows):
+                        # A row vanished between the locked read and the update
+                        # (it cannot under the lock, so this is a store fault):
+                        # abort the whole adjustment rather than half-apply it.
+                        raise QuotaStoreUnavailableError(
+                            "job quota rows changed during the adjustment"
+                        )
                     adjustments.append(
                         {
                             "field": "monthly_limit",
                             "old_value": old_job,
                             "new_value": int(job_limit),
-                            "quota_rows_updated": int(result.rowcount or 0),
+                            "quota_rows_updated": updated,
                         }
                     )
 
@@ -268,7 +350,7 @@ def set_tenant_quotas(
                     ),
                     {"t": tenant},
                 ).mappings().first()
-    except QuotaAdjustmentError:
+    except (QuotaAdjustmentError, QuotaStoreUnavailableError):
         raise
     except Exception as exc:
         logger.warning("quota adjustment failed: %s", type(exc).__name__)
@@ -308,9 +390,8 @@ def list_adjustments(tenant_id: str, limit: int = 50) -> List[Dict[str, Any]]:
     bounded = max(1, min(int(limit or 50), 200))
     try:
         SessionLocal = key_store._session_factory()
+        _ensure_schema_once()
         with SessionLocal() as session:
-            _ensure_schema(session)
-            session.commit()
             rows = session.execute(
                 text(
                     "SELECT adjustment_id, tenant_id, actor, field, old_value, new_value, created_at "

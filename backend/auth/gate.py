@@ -600,6 +600,61 @@ def reserve_unit(provided_key: Optional[str]) -> Tuple[str, Optional[TenantConte
     return reserve_units(provided_key, 1)
 
 
+def release_units(
+    provided_key: Optional[str],
+    units: int = 1,
+) -> int:
+    """Give back units reserved for work that was never created.
+
+    :func:`reserve_units` charges BEFORE a durable job row exists, so a replay
+    can never double-charge. When that row cannot be created (queue capacity
+    exhausted, store unavailable) the documented contract is that the request
+    charges nothing, and this is the compensation for it.
+
+    Only the CURRENT month bucket is refunded and it is never driven below
+    zero: a unit charged in a previous month has already been superseded by the
+    rollover and is not resurrected here. Returns the number of units actually
+    refunded (0 or ``units``); a caller must not treat 0 as an error.
+    """
+    if not isinstance(units, int) or units < 1:
+        return 0
+    from backend.auth.models import TenantQuota, current_usage_month
+    from backend.auth.tokens import hash_token
+
+    if not provided_key or not provided_key.strip():
+        return 0
+    if not _metering_configured():
+        return 0
+
+    key_hash = hash_token(provided_key)
+    month = current_usage_month()
+    try:
+        SessionLocal = _session_factory()
+    except Exception as exc:
+        raise MeteredGateError("metering store unavailable") from exc
+
+    try:
+        with SessionLocal() as session:
+            result = session.execute(
+                update(TenantQuota)
+                .where(
+                    TenantQuota.api_key_hash == key_hash,
+                    TenantQuota.usage_month == month,
+                    TenantQuota.current_month_usage >= units,
+                )
+                .values(
+                    current_month_usage=TenantQuota.current_month_usage - units,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            return int(result.rowcount or 0)
+    except MeteredGateError:
+        raise
+    except Exception as exc:
+        raise MeteredGateError("metering release failed") from exc
+
+
 def reserve_units(
     provided_key: Optional[str],
     units: int = 1,

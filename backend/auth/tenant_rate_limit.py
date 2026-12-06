@@ -183,9 +183,12 @@ def _ensure_schema(url: str) -> None:
         if url.startswith("postgresql://")
         else url
     )
+    from backend.auth.schema_gate import lock_schema_bootstrap
+
     engine = create_engine(ddl_url, future=True)
     try:
         with engine.begin() as conn:
+            lock_schema_bootstrap(conn)
             conn.execute(text(_DDL))
     finally:
         try:

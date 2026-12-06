@@ -1233,10 +1233,13 @@ async def create_document_job(request: Request) -> JSONResponse:
         # client may retry the same key once capacity frees up.
         if idem_key:
             idempotency_store.release(idem_key, tenant)
+        # No job row was created, so the reserved job unit is refunded.
+        admission_boundary.refund_units(provided, adm)
         return _async_not_ready(exc.code, rid, "pending queue capacity exhausted; retry later")
     except async_jobs.AsyncStoreUnavailableError:
         if idem_key:
             idempotency_store.release(idem_key, tenant)
+        admission_boundary.refund_units(provided, adm)
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable; request not admitted")
 
     ensure_worker_started()

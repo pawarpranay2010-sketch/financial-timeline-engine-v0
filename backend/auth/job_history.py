@@ -17,10 +17,19 @@ accepts a caller-supplied tenant id, and an unknown/foreign job id is
 indistinguishable from a nonexistent one because it is never selected.
 
 A website visitor request carries a visitor scope (bound by the edge proxy).
-When that scope is present the listing is narrowed to
-``owner_type = 'website_visitor' AND visitor_id = :v`` — the SAME predicate
-``async_jobs.get_job`` already enforces — so a visitor cannot enumerate other
-visitors' job metadata inside the shared website tenant.
+When that scope is present the listing is narrowed to the SAME predicate
+``async_jobs.get_job`` / ``get_result_record`` / ``get_job_request_json``
+enforce:
+
+    (owner_type <> 'website_visitor' OR visitor_id = :v)
+
+so a visitor sees its own visitor rows plus the tenant's non-visitor rows (a
+job the same tenant created through the API), and never another visitor's job
+metadata inside the shared website tenant. The pre-fix listing required
+``owner_type = 'website_visitor'`` on EVERY visitor-scoped read, which made a
+tenant's own developer-created jobs disappear from its history whenever the
+read arrived through the website surface — the same defect A1 fixed for
+individual retrieval.
 
 WHAT IS DELIBERATELY NOT SELECTED
 ---------------------------------
@@ -331,8 +340,11 @@ def list_jobs(
         clauses.append("kind = :kind")
         params["kind"] = kind
     if visitor_id is not None:
-        # Mirrors async_jobs.get_job: a visitor scope narrows to that visitor.
-        clauses.append("owner_type = 'website_visitor' AND visitor_id = :v")
+        # Same ownership rule as async_jobs.get_job/get_result_record: a visitor
+        # scope sees its own visitor rows plus the tenant's non-visitor rows,
+        # and never another visitor's row. Listing and individual retrieval
+        # must agree, or a job is "listed but 404" (or the reverse).
+        clauses.append("(owner_type <> 'website_visitor' OR visitor_id = :v)")
         params["v"] = visitor_id
     if cursor is not None:
         created_at, job_id = decode_cursor(cursor)
