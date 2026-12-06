@@ -287,3 +287,23 @@ tenant, its key and its worker credential are gone.
 * The phone never sends the credential anywhere but the tunnel, which terminates
   on the laptop's loopback. There is no public tunnel, no Railway variable, no
   deployment and no production job.
+
+### The one inherited-environment caveat
+
+`configure_env()` overwrites the database DSNs and the harness secrets, but it
+**does not clear the rest of your shell environment**. If that shell exports
+`REDIS_URL`, `RAPIDAPI_HOST`, `RAPIDAPI_ENDPOINT` or financial/AI provider keys,
+the child process inherits them. None of those are read on the job-admission or
+worker path this harness exercises (`redis_status()` explicitly never connects
+at startup; the Redis tracker and provider adapters are reached only by the
+live market-data and AI-executive routes, which the harness never calls), so the
+run stays loopback-only — verified here by running with a clean environment.
+If your shell is an operator shell that sources production values, be explicit:
+
+```bash
+env -i HOME="$HOME" PATH="$PATH" \
+  CANDIDATE_ROOT=$PWD .venv/bin/python pilot/reconstruction/tests/tools/android_worker_integration.py
+```
+
+That is the form in which the 14/14 result above was reproduced on a clean
+environment; `env -i` removes the question entirely.
