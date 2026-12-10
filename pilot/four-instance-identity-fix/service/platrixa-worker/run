@@ -1,0 +1,1055 @@
+#!/bin/sh
+# Platrixa - additive run script with service-local instance identity.
+#
+# This is an additive compatibility copy of device/termux/service/platrixa-worker/run.
+# It does not replace the tracked original. It resolves INSTANCE from the service
+# directory first, then derives every per-instance path from that identity.
+#
+# Remediation round (C-1, C-2, C-3, H-1):
+#   H-1  SERVICE_DIR comes from this script's own directory. PLATRIXA_SERVICE_DIR
+#        is refused unless an isolated test fixture explicitly opts in.
+#   C-2  The resolved identity, its suffix, the registry location and the
+#        security-critical executables are snapshotted before the env file is
+#        sourced; a config file that changes any of them fails closed.
+#   C-1  The registry digest is taken over the same normalized credential value
+#        the worker uses (`_read_key_file` -> str.strip()), so two files holding
+#        the same effective credential cannot register twice.
+#   C-3  Locks are published with an atomic, content-bearing hard link so an
+#        incomplete owner record is never visible, and are only reclaimed after
+#        the owner record proves the previous owner is gone.
+
+set -eu
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+HOME_DIR="${HOME:?HOME must be set}"
+
+platrixa_die() {
+    echo "platrixa-worker: $*" >&2
+    exit 78
+}
+
+# --- H-1: bind the service identity to this script's own directory -----------
+# The canonical service directory is derived from $0. An override is resolved
+# independently and rejected unless it is an explicitly permitted isolated test
+# fixture. `pwd -P` resolves symlinks, so a symlinked or traversal spelling is
+# compared after canonicalization instead of as a string.
+if ! RUN_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"; then
+    platrixa_die "cannot resolve the script directory from \$0 ($0)"
+fi
+if [ -z "$RUN_DIR" ] || [ ! -d "$RUN_DIR" ]; then
+    platrixa_die "cannot resolve the script directory from \$0 ($0)"
+fi
+
+if [ -n "${PLATRIXA_SERVICE_DIR:-}" ]; then
+    if [ "${PLATRIXA_ALLOW_SERVICE_DIR_OVERRIDE:-0}" != "1" ]; then
+        echo "platrixa-worker: refusing PLATRIXA_SERVICE_DIR=$PLATRIXA_SERVICE_DIR: the service directory is derived from this script ($RUN_DIR) and must not be replaced by configuration. Unset PLATRIXA_SERVICE_DIR (only an isolated test fixture may set PLATRIXA_ALLOW_SERVICE_DIR_OVERRIDE=1)." >&2
+        exit 78
+    fi
+    case "$PLATRIXA_SERVICE_DIR" in
+        *../*|*/..|..)
+            platrixa_die "PLATRIXA_SERVICE_DIR escapes its parent: $PLATRIXA_SERVICE_DIR"
+            ;;
+    esac
+    if [ -L "$PLATRIXA_SERVICE_DIR" ]; then
+        platrixa_die "PLATRIXA_SERVICE_DIR must not be a symlink: $PLATRIXA_SERVICE_DIR"
+    fi
+    if [ ! -d "$PLATRIXA_SERVICE_DIR" ]; then
+        platrixa_die "PLATRIXA_SERVICE_DIR is not a directory: $PLATRIXA_SERVICE_DIR"
+    fi
+    if ! SERVICE_DIR="$(CDPATH= cd -- "$PLATRIXA_SERVICE_DIR" && pwd -P)"; then
+        platrixa_die "cannot canonicalize PLATRIXA_SERVICE_DIR: $PLATRIXA_SERVICE_DIR"
+    fi
+    if [ -z "$SERVICE_DIR" ] || [ ! -d "$SERVICE_DIR" ]; then
+        platrixa_die "cannot canonicalize PLATRIXA_SERVICE_DIR: $PLATRIXA_SERVICE_DIR"
+    fi
+else
+    SERVICE_DIR="$RUN_DIR"
+fi
+
+# --- F-4: the identity resolver is bound to the canonical service directory --
+# The resolver is behaviour, not configuration. It is discovered only inside
+# the canonical service directory (or its documented additive parents
+# ../identity and ../../identity), and every candidate is checked as a regular,
+# non-symlink file whose canonical directory is one of those trusted locations.
+# PLATRIXA_IDENTITY_LIB is refused outright unless an isolated test fixture opts
+# in explicitly, and even with the opt-in it must resolve to a service-local
+# file: another instance's resolver can never be selected.
+_platrixa_identity_lib_ok() {
+    # $1 = candidate resolver path. 0 only for a trusted service-local file.
+    _il_path="$1"
+    [ -n "$_il_path" ] || return 1
+    [ -L "$_il_path" ] && return 1
+    [ -f "$_il_path" ] && [ -r "$_il_path" ] || return 1
+    [ "${_il_path##*/}" = "platrixa_instance_identity.sh" ] || return 1
+    if ! _il_dir="$(CDPATH= cd -- "$(dirname -- "$_il_path")" && pwd -P)"; then
+        return 1
+    fi
+    if ! _il_top="$(CDPATH= cd -- "$SERVICE_DIR" && pwd -P)"; then
+        return 1
+    fi
+    if ! _il_parent="$(CDPATH= cd -- "$SERVICE_DIR/.." && pwd -P)"; then
+        return 1
+    fi
+    if ! _il_grand="$(CDPATH= cd -- "$SERVICE_DIR/../.." && pwd -P)"; then
+        return 1
+    fi
+    # Never trust a resolver reached through a root-level parent.
+    [ "$_il_top" != "/" ] || return 1
+    [ "$_il_dir" = "$_il_top" ] && return 0
+    [ "$_il_dir" = "$_il_top/identity" ] && return 0
+    if [ "$_il_parent" != "/" ] && [ "$_il_dir" = "$_il_parent" ]; then
+        return 0
+    fi
+    if [ "$_il_grand" != "/" ] && [ "$_il_dir" = "$_il_grand" ]; then
+        return 0
+    fi
+    if [ "$_il_parent" != "/" ] && [ "$_il_dir" = "$_il_parent/identity" ]; then
+        return 0
+    fi
+    if [ "$_il_grand" != "/" ] && [ "$_il_dir" = "$_il_grand/identity" ]; then
+        return 0
+    fi
+    return 1
+}
+
+if [ -n "${PLATRIXA_IDENTITY_LIB:-}" ]; then
+    if [ "${PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE:-0}" != "1" ]; then
+        echo "platrixa-worker: refusing PLATRIXA_IDENTITY_LIB=$PLATRIXA_IDENTITY_LIB: the identity resolver is resolved from the canonical service directory ($SERVICE_DIR), not from configuration. Unset it (only an isolated test fixture may set PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE=1)." >&2
+        exit 78
+    fi
+    if ! _platrixa_identity_lib_ok "$PLATRIXA_IDENTITY_LIB"; then
+        echo "platrixa-worker: refusing PLATRIXA_IDENTITY_LIB=$PLATRIXA_IDENTITY_LIB: it is not a regular resolver file inside the canonical service directory ($SERVICE_DIR)" >&2
+        exit 78
+    fi
+    IDENTITY_LIB="$PLATRIXA_IDENTITY_LIB"
+else
+    IDENTITY_LIB=""
+    for candidate in \
+        "$SERVICE_DIR/platrixa_instance_identity.sh" \
+        "$SERVICE_DIR/identity/platrixa_instance_identity.sh" \
+        "$SERVICE_DIR/../identity/platrixa_instance_identity.sh" \
+        "$SERVICE_DIR/../../identity/platrixa_instance_identity.sh"; do
+        if _platrixa_identity_lib_ok "$candidate"; then
+            IDENTITY_LIB="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "$IDENTITY_LIB" ]; then
+    echo "platrixa-worker: identity resolver not found inside the canonical service directory: $SERVICE_DIR" >&2
+    exit 78
+fi
+
+PLATRIXA_IDENTITY_LIBRARY=1
+# shellcheck disable=SC1090
+. "$IDENTITY_LIB"
+SERVICE_DIR="$SERVICE_DIR"
+export SERVICE_DIR PLATRIXA_SERVICE_DIR
+if ! platrixa_resolve_instance; then
+    exit 78
+fi
+# The resolver canonicalizes SERVICE_DIR; publish the canonical value so the
+# exported PLATRIXA_SERVICE_DIR agrees with it and configuration cannot move it.
+PLATRIXA_SERVICE_DIR="$SERVICE_DIR"
+export PLATRIXA_SERVICE_DIR
+
+# --- instance identity -------------------------------------------------------
+if [ "$INSTANCE" = "default" ]; then
+    SUFFIX=""
+else
+    SUFFIX="-$INSTANCE"
+fi
+
+ENV_FILE="${PLATRIXA_WORKER_ENV_FILE:-$HOME_DIR/.platrixa/worker$SUFFIX.env}"
+KEY_FILE="${PLATRIXA_WORKER_KEY_FILE:-$HOME_DIR/.platrixa/worker$SUFFIX.key}"
+REPO_DIR="${PLATRIXA_REPO_DIR:-$HOME_DIR/platrixa}"
+PYTHON="${PLATRIXA_PYTHON:-$PREFIX/bin/python}"
+LOG_DIR="${PLATRIXA_LOG_DIR:-$HOME_DIR/.platrixa/logs}"
+LOG_FILE="${PLATRIXA_LOG_FILE:-$LOG_DIR/worker$SUFFIX.log}"
+LOCK_PATH="${PLATRIXA_LOCK_FILE:-$HOME_DIR/.platrixa/locks/worker$SUFFIX.lock}"
+STATUS_DIR="${PLATRIXA_STATUS_DIR:-$HOME_DIR/.platrixa/status}"
+STATUS_FILE="${PLATRIXA_WORKER_STATUS_FILE:-$STATUS_DIR/worker$SUFFIX.json}"
+SLOT_DIR="${PLATRIXA_SLOT_DIR:-$HOME_DIR/.platrixa/slots}"
+SLOT_MAX="${PLATRIXA_SLOT_MAX:-1}"
+SLOT_WAIT="${PLATRIXA_SLOT_WAIT_S:-5}"
+MODEL_HEALTH_URL="${PLATRIXA_MODEL_HEALTH_URL:-http://127.0.0.1:11434/v1/models}"
+READINESS_ATTEMPTS="${PLATRIXA_READINESS_ATTEMPTS:-60}"
+READINESS_INTERVAL="${PLATRIXA_READINESS_INTERVAL:-2}"
+
+# --- C-2: snapshot everything configuration loading must not change ---------
+# The env file is sourced below with `set -a`, so a plain assignment there
+# (INSTANCE=default, SUFFIX=, PLATRIXA_CREDENTIAL_REGISTRY_DIR=..., PYTHON=...)
+# would silently repoint the identity, the registry or the interpreter used for
+# digesting and comparing credentials. These snapshots are private and are
+# verified immediately after sourcing: any difference fails closed.
+_PLATRIXA_ID_INSTANCE="$INSTANCE"
+_PLATRIXA_ID_SUFFIX="$SUFFIX"
+_PLATRIXA_ID_SERVICE_DIR="$SERVICE_DIR"
+_PLATRIXA_ID_REGISTRY_DIR_VAR="${PLATRIXA_CREDENTIAL_REGISTRY_DIR-}"
+_PLATRIXA_ID_REGISTRY_DIR="${PLATRIXA_CREDENTIAL_REGISTRY_DIR:-$HOME_DIR/.platrixa/credential-registry}"
+_PLATRIXA_ID_PYTHON="$PYTHON"
+_PLATRIXA_ID_REPO_DIR="$REPO_DIR"
+_PLATRIXA_ID_PATH="$PATH"
+_PLATRIXA_ID_IFS="$IFS"
+
+# --- C-3: pin the executables the lock and registry logic uses ---------------
+# Absolute paths are resolved before any configuration file is evaluated, so a
+# function of the same name defined by the env file cannot intercept them.
+_PLATRIXA_MKDIR="$(command -v mkdir 2>/dev/null || printf '')"
+_PLATRIXA_LN="$(command -v ln 2>/dev/null || printf '')"
+_PLATRIXA_RM="$(command -v rm 2>/dev/null || printf '')"
+_PLATRIXA_MV="$(command -v mv 2>/dev/null || printf '')"
+_PLATRIXA_CHMOD="$(command -v chmod 2>/dev/null || printf '')"
+_PLATRIXA_CAT="$(command -v cat 2>/dev/null || printf '')"
+_PLATRIXA_STAT="$(command -v stat 2>/dev/null || printf '')"
+_PLATRIXA_ID_BIN="$(command -v id 2>/dev/null || printf '')"
+_PLATRIXA_GREP="$(command -v grep 2>/dev/null || printf '')"
+_PLATRIXA_SLEEP="$(command -v sleep 2>/dev/null || printf '')"
+for _platrixa_tool in \
+    "$_PLATRIXA_MKDIR" "$_PLATRIXA_LN" "$_PLATRIXA_RM" "$_PLATRIXA_MV" \
+    "$_PLATRIXA_CHMOD" "$_PLATRIXA_CAT" "$_PLATRIXA_GREP" "$_PLATRIXA_SLEEP" \
+    "$_PLATRIXA_ID_BIN"; do
+    if [ -z "$_platrixa_tool" ]; then
+        echo "platrixa-worker[$INSTANCE]: missing a required base utility (mkdir/ln/rm/mv/chmod/cat/grep/sleep/id)" >&2
+        exit 78
+    fi
+done
+
+log() {
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) platrixa-worker[$INSTANCE]: $*"
+}
+
+_platrixa_locks_parent="${LOCK_PATH%/*}"
+if [ -z "$_platrixa_locks_parent" ] || [ "$_platrixa_locks_parent" = "$LOCK_PATH" ]; then
+    _platrixa_locks_parent="."
+fi
+"$_PLATRIXA_MKDIR" -p "$LOG_DIR" "$STATUS_DIR" "$SLOT_DIR" "$_platrixa_locks_parent" "$HOME_DIR/.platrixa/locks"
+
+# --- C-3: atomic, content-bearing locks -------------------------------------
+# Acquisition never exposes an owner record that is incomplete. A record is
+# written in full to a private temporary file in the lock's own directory and
+# then published with a single `ln`. A hard link is atomic: exactly one process
+# can publish, and the record is complete at the instant the name becomes
+# visible. There is therefore no window in which a peer can observe an empty or
+# half-written owner record.
+#
+# Recovery is deliberately conservative:
+#   * A lock is only reclaimed after its owner record is read, validated and
+#     proven dead (`/proc/<pid>` gone, or the recorded start time no longer
+#     matches the live process, which is PID reuse).
+#   * A missing, unreadable, symlinked, malformed or token-less owner record is
+#     never treated as stale: it is never deleted.
+#   * Reclaiming is serialised by a second lock built the same way, and
+#     staleness is re-verified while holding it.
+#   * If the filesystem cannot publish with `ln`, or ownership cannot be
+#     recorded, acquisition fails closed instead of degrading to the old
+#     mkdir-then-write pattern.
+#   * Release removes the lock only when the owner record names this process.
+_platrixa_define_lock_helpers() {
+    _platrixa_proc_start_token() {
+        # $1 = pid. Prints /proc/<pid>/stat field 22 (process start time).
+        "$PYTHON" -c 'import sys
+try:
+    with open("/proc/%s/stat" % sys.argv[1], "rb") as handle:
+        data = handle.read()
+except Exception:
+    sys.exit(1)
+try:
+    rest = data[data.rindex(b")") + 2:].split()
+except ValueError:
+    sys.exit(1)
+if len(rest) < 20:
+    sys.exit(1)
+token = rest[19].decode("ascii", "strict")
+if not token.isdigit():
+    sys.exit(1)
+sys.stdout.write(token)' "$1" 2>/dev/null
+    }
+
+    _platrixa_lock_owner_state() {
+        # $1 = lock path. Prints: alive | stale | ambiguous | gone.
+        # `gone` means the name is absent now (a peer published and released it,
+        # or it was reclaimed, while this inspection ran). The caller retries.
+        #
+        # The record is read once through `cat` into a variable. A redirection
+        # on a compound command (`done <"$lock"`) makes a whole POSIX shell
+        # exit when the file disappears between the existence check and the
+        # open, which used to abort a legitimate contender with exit 2.
+        _os_lock="$1"
+        if [ -L "$_os_lock" ]; then
+            printf 'ambiguous'
+            return 0
+        fi
+        if [ ! -e "$_os_lock" ]; then
+            printf 'gone'
+            return 0
+        fi
+        if [ ! -f "$_os_lock" ] || [ ! -r "$_os_lock" ]; then
+            printf 'ambiguous'
+            return 0
+        fi
+        _os_read_rc=0
+        _os_content="$("$_PLATRIXA_CAT" "$_os_lock" 2>/dev/null)" || _os_read_rc=$?
+        if [ "$_os_read_rc" -ne 0 ]; then
+            # The read failed even though the path looked present a moment ago:
+            # the record vanished between the check and the read (a peer
+            # released it). The new state is decided on the next attempt, and a
+            # genuinely unreadable record is caught by the -r check above.
+            printf 'gone'
+            return 0
+        fi
+        if [ -z "$_os_content" ]; then
+            # The read succeeded and the record is empty: never guess.
+            printf 'ambiguous'
+            return 0
+        fi
+        _os_saved_ifs="$IFS"
+        IFS='
+'
+        set -- $_os_content
+        IFS="$_os_saved_ifs"
+        if [ "$#" -ne 2 ]; then
+            printf 'ambiguous'
+            return 0
+        fi
+        _os_pid=""
+        _os_token=""
+        for _os_line in "$@"; do
+            case "$_os_line" in
+                pid=*) _os_pid="${_os_line#pid=}" ;;
+                start=*) _os_token="${_os_line#start=}" ;;
+                *) printf 'ambiguous'; return 0 ;;
+            esac
+        done
+        case "$_os_pid" in ''|*[!0-9]*) printf 'ambiguous'; return 0 ;; esac
+        case "$_os_token" in ''|*[!0-9]*) printf 'ambiguous'; return 0 ;; esac
+        if [ "$_os_token" = "0" ]; then
+            # Ownership was recorded without a verifiable start time.
+            printf 'ambiguous'
+            return 0
+        fi
+        if [ ! -d "/proc/$_os_pid" ]; then
+            if [ -d /proc ]; then
+                printf 'stale'
+                return 0
+            fi
+            if kill -0 "$_os_pid" 2>/dev/null; then
+                printf 'alive'
+                return 0
+            fi
+            printf 'stale'
+            return 0
+        fi
+        _os_now="$(_platrixa_proc_start_token "$_os_pid" 2>/dev/null || printf '')"
+        case "$_os_now" in
+            ''|*[!0-9]*)
+                # The owner exited between the /proc check above and this token
+                # read (its still-present record is the only trace). That is a
+                # dead owner, not an unverifiable record: report it stale so it
+                # is reclaimed only under the reclaim guard. If /proc/<pid>
+                # still exists, the record genuinely cannot be verified and is
+                # never treated as stale.
+                if [ -d "/proc/$_os_pid" ]; then
+                    printf 'ambiguous'
+                    return 0
+                fi
+                if [ -d /proc ]; then
+                    printf 'stale'
+                    return 0
+                fi
+                if kill -0 "$_os_pid" 2>/dev/null; then
+                    printf 'alive'
+                    return 0
+                fi
+                printf 'stale'
+                return 0
+                ;;
+        esac
+        if [ "$_os_now" != "$_os_token" ]; then
+            # Same PID number, different process: PID reuse.
+            printf 'stale'
+            return 0
+        fi
+        printf 'alive'
+    }
+
+    _platrixa_lock_is_ours() {
+        # $1 = lock path. 0 only when it is a regular, non-symlink file that
+        # names this process as the owner. The record is read with `cat` for the
+        # same reason as above: no redirection that a vanished file can turn
+        # into a fatal shell error.
+        _lo_lock="$1"
+        if [ -L "$_lo_lock" ] || [ ! -f "$_lo_lock" ]; then
+            return 1
+        fi
+        _lo_content="$("$_PLATRIXA_CAT" "$_lo_lock" 2>/dev/null || printf '')"
+        _lo_pid=""
+        _lo_saved_ifs="$IFS"
+        IFS='
+'
+        set -- $_lo_content
+        IFS="$_lo_saved_ifs"
+        for _lo_line in "$@"; do
+            case "$_lo_line" in
+                pid=*) _lo_pid="${_lo_line#pid=}" ;;
+            esac
+        done
+        if [ "$_lo_pid" != "$$" ]; then
+            return 1
+        fi
+        return 0
+    }
+
+    _platrixa_lock_try() {
+        # $1 = lock path.
+        #   0 acquired
+        #   1 held by a live owner (or a non-file name that occupies the path)
+        #   2 fail closed: ambiguous/unreadable record, or a genuine publication
+        #     or filesystem error
+        #   3 the lock name vanished between our failed publication and the
+        #     existence re-check: a contended lock, retryable (bounded by the
+        #     caller); never a fatal registry error on its own
+        _lt_lock="$1"
+        # A lock path that exists but is not a plain file (a directory from the
+        # previous format, a symlink, a device) is never used: `ln file dir`
+        # would create the link *inside* the directory and falsely report
+        # success, so it is reported as held and then treated as ambiguous.
+        if [ -L "$_lt_lock" ]; then
+            return 1
+        fi
+        if [ -e "$_lt_lock" ] && [ ! -f "$_lt_lock" ]; then
+            return 1
+        fi
+        _lt_dir="${_lt_lock%/*}"
+        if [ -z "$_lt_dir" ] || [ "$_lt_dir" = "$_lt_lock" ]; then
+            _lt_dir="."
+        fi
+        _lt_tmp="$_lt_dir/.platrixa-lock.$$"
+        "$_PLATRIXA_RM" -f "$_lt_tmp" 2>/dev/null || true
+        _lt_start="$(_platrixa_proc_start_token "$$" 2>/dev/null || printf '')"
+        case "$_lt_start" in ''|*[!0-9]*) _lt_start=0 ;; esac
+        if ! printf 'pid=%s\nstart=%s\n' "$$" "$_lt_start" >"$_lt_tmp" 2>/dev/null; then
+            "$_PLATRIXA_RM" -f "$_lt_tmp" 2>/dev/null || true
+            return 2
+        fi
+        if ! "$_PLATRIXA_CHMOD" 600 "$_lt_tmp" 2>/dev/null; then
+            "$_PLATRIXA_RM" -f "$_lt_tmp" 2>/dev/null || true
+            return 2
+        fi
+        if "$_PLATRIXA_LN" "$_lt_tmp" "$_lt_lock" 2>/dev/null; then
+            "$_PLATRIXA_RM" -f "$_lt_tmp" 2>/dev/null || true
+            # Publishing must have produced our own complete record at the
+            # lock path itself, not a link created inside some directory.
+            if _platrixa_lock_is_ours "$_lt_lock"; then
+                return 0
+            fi
+            return 2
+        fi
+        "$_PLATRIXA_RM" -f "$_lt_tmp" 2>/dev/null || true
+        if [ -e "$_lt_lock" ] || [ -L "$_lt_lock" ]; then
+            return 1
+        fi
+        # `ln` failed and the name is not there now. Either a peer published
+        # and removed it in between (contention: retry), or the filesystem
+        # cannot publish at all (a genuine error: the bounded retries end and
+        # the caller still fails closed). The two are told apart by retrying.
+        return 3
+    }
+
+    _platrixa_lock_release() {
+        # $1 = lock path. Removes it only when this process owns it.
+        _lr_lock="$1"
+        [ -e "$_lr_lock" ] || [ -L "$_lr_lock" ] || return 0
+        if ! _platrixa_lock_is_ours "$_lr_lock"; then
+            return 1
+        fi
+        "$_PLATRIXA_RM" -f "$_lr_lock" 2>/dev/null || return 1
+        return 0
+    }
+
+    _platrixa_lock_reclaim() {
+        # $1 = lock path. Reclaims only a lock proven stale, under a guard lock.
+        # Return codes:
+        #   0  reclaimed, or the lock was already gone (safe to retry publish)
+        #   1  a peer holds the reclaim guard right now (bounded retry)
+        #   2  a guard or owner record is ambiguous/unverifiable (fail closed)
+        _rc_lock="$1"
+        _rc_guard="$_rc_lock.reclaim"
+        _rc_guard_ok=0
+        _rc_guard_attempt=0
+        while [ "$_rc_guard_ok" -eq 0 ]; do
+            _rc_guard_attempt=$((_rc_guard_attempt + 1))
+            _rc_guard_rc=0
+            _platrixa_lock_try "$_rc_guard" || _rc_guard_rc=$?
+            case "$_rc_guard_rc" in
+                0) _rc_guard_ok=1 ;;
+                3)
+                    # The guard name disappeared during publication: bounded retry.
+                    if [ "$_rc_guard_attempt" -ge 4 ]; then
+                        return 1
+                    fi
+                    "$_PLATRIXA_SLEEP" 0.05 2>/dev/null || true
+                    ;;
+                *)
+                    _rc_guard_state="$(_platrixa_lock_owner_state "$_rc_guard")"
+                    case "$_rc_guard_state" in
+                        gone)
+                            if [ "$_rc_guard_attempt" -ge 4 ]; then
+                                return 1
+                            fi
+                            "$_PLATRIXA_SLEEP" 0.05 2>/dev/null || true
+                            ;;
+                        stale)
+                            if [ "$_rc_guard_attempt" -ge 4 ]; then
+                                return 1
+                            fi
+                            "$_PLATRIXA_RM" -f "$_rc_guard" 2>/dev/null || true
+                            ;;
+                        alive)
+                            return 1
+                            ;;
+                        *)
+                            return 2
+                            ;;
+                    esac
+                    ;;
+            esac
+        done
+        _rc_state="$(_platrixa_lock_owner_state "$_rc_lock")"
+        case "$_rc_state" in
+            stale)
+                "$_PLATRIXA_RM" -f "$_rc_lock" 2>/dev/null || true
+                ;;
+            gone)
+                # The lock vanished while we held the guard: the owner released
+                # it (or a peer reclaimed it). Nothing is left to reclaim.
+                _platrixa_lock_release "$_rc_guard" || true
+                return 0
+                ;;
+            *)
+                _platrixa_lock_release "$_rc_guard" || true
+                return 2
+                ;;
+        esac
+        _platrixa_lock_release "$_rc_guard" || true
+        return 0
+    }
+
+    _platrixa_lock_acquire() {
+        # $1 = lock path, $2 = bounded attempts, $3 = sleep between attempts.
+        _la_lock="$1"
+        _la_tries="$2"
+        _la_nap="$3"
+        case "$_la_tries" in ''|*[!0-9]*) _la_tries=1 ;; esac
+        if [ "$_la_tries" -lt 1 ]; then
+            _la_tries=1
+        fi
+        _la_n=0
+        # A lock name that vanishes between a failed `ln` and the existence
+        # re-check is a normal handoff between peers that hold the lock for a
+        # few milliseconds, not corruption. It is retried immediately with a
+        # bounded budget: a genuine publication error fails the same way every
+        # time, so the budget ends and the caller still fails closed.
+        _la_gone=0
+        _la_gone_max=20
+        # Hard iteration cap: every retry path below (vanish, reclaim, stale) is
+        # individually bounded, and this guarantees the loop terminates even if
+        # a filesystem misbehaves in a way none of them anticipated.
+        _la_loop=0
+        _la_loop_max=$((_la_tries + 200))
+        while [ "$_la_n" -lt "$_la_tries" ]; do
+            _la_loop=$((_la_loop + 1))
+            if [ "$_la_loop" -gt "$_la_loop_max" ]; then
+                return 2
+            fi
+            _la_rc=0
+            _platrixa_lock_try "$_la_lock" || _la_rc=$?
+            if [ "$_la_rc" -eq 0 ]; then
+                return 0
+            fi
+            if [ "$_la_rc" -eq 2 ]; then
+                return 2
+            fi
+            if [ "$_la_rc" -eq 3 ]; then
+                _la_gone=$((_la_gone + 1))
+                if [ "$_la_gone" -gt "$_la_gone_max" ]; then
+                    return 2
+                fi
+                "$_PLATRIXA_SLEEP" 0.01 2>/dev/null || true
+                continue
+            fi
+            _la_state="$(_platrixa_lock_owner_state "$_la_lock")"
+            if [ "$_la_state" = "gone" ]; then
+                # The name disappeared between our failed publication and this
+                # inspection: the same normal handoff as rc 3.
+                _la_gone=$((_la_gone + 1))
+                if [ "$_la_gone" -gt "$_la_gone_max" ]; then
+                    return 2
+                fi
+                "$_PLATRIXA_SLEEP" 0.01 2>/dev/null || true
+                continue
+            fi
+            # A verifiable live owner reset the vanish budget: only consecutive
+            # vanish observations are bounded.
+            _la_gone=0
+            if [ "$_la_state" = "stale" ]; then
+                _la_reclaim_rc=0
+                _platrixa_lock_reclaim "$_la_lock" || _la_reclaim_rc=$?
+                if [ "$_la_reclaim_rc" -eq 2 ]; then
+                    return 2
+                fi
+                if [ "$_la_reclaim_rc" -ne 0 ]; then
+                    # A peer is reclaiming the same stale lock: bounded retry.
+                    _la_gone=$((_la_gone + 1))
+                    if [ "$_la_gone" -gt "$_la_gone_max" ]; then
+                        return 2
+                    fi
+                    "$_PLATRIXA_SLEEP" "$_la_nap" 2>/dev/null || "$_PLATRIXA_SLEEP" 1
+                fi
+                continue
+            fi
+            if [ "$_la_state" != "alive" ]; then
+                # Missing, unreadable, symlinked, malformed or unverifiable
+                # owner record: never reclaimed, never reported as a healthy
+                # holder. Fail closed.
+                return 2
+            fi
+            _la_n=$((_la_n + 1))
+            if [ "$_la_n" -lt "$_la_tries" ]; then
+                "$_PLATRIXA_SLEEP" "$_la_nap" 2>/dev/null || "$_PLATRIXA_SLEEP" 1
+            fi
+        done
+        return 1
+    }
+}
+
+_platrixa_define_lock_helpers
+
+if _platrixa_lock_acquire "$LOCK_PATH" "${PLATRIXA_INSTANCE_LOCK_RETRIES:-1}" "${PLATRIXA_LOCK_SLEEP:-0.1}"; then
+    :
+else
+    _instance_lock_rc=$?
+    case "$_instance_lock_rc" in
+        1)
+            log "another instance already holds $LOCK_PATH; not starting a duplicate"
+            exit 0
+            ;;
+        *)
+            echo "platrixa-worker[$INSTANCE]: refusing to start: cannot acquire the instance lock safely at $LOCK_PATH (the lock could not be published atomically, or its owner record is missing, malformed or not verifiable, so it is not treated as stale)" >&2
+            exit 78
+            ;;
+    esac
+fi
+
+release_lock() { _platrixa_lock_release "$LOCK_PATH" || true; }
+trap release_lock EXIT
+
+# --- F-03: environment file validation (fail closed BEFORE sourcing) --------
+# Policy: ENV_FILE must be a regular, non-symlinked file, readable, owned by
+# the current effective UID (the Termux service user), and not writable by
+# group or others. We never chmod it: the operator fixes it. This mirrors the
+# worker-key policy and keeps env contents (partial config) out of other users'
+# reach. Android/Termux note: files under $HOME are owned by the Termux app
+# UID, which is also the UID runit runs as, so owner == `id -u` holds. If a
+# platform cannot report ownership reliably, the check fails closed.
+if [ -L "$ENV_FILE" ]; then
+    echo "platrixa-worker[$INSTANCE]: refusing symlinked env file: $ENV_FILE (replace the symlink with a regular file)" >&2
+    exit 78
+fi
+if [ ! -e "$ENV_FILE" ]; then
+    echo "platrixa-worker[$INSTANCE]: missing env file: $ENV_FILE (copy worker.env.example)" >&2
+    exit 78
+fi
+if [ ! -f "$ENV_FILE" ]; then
+    echo "platrixa-worker[$INSTANCE]: env file is not a regular file: $ENV_FILE" >&2
+    exit 78
+fi
+if [ ! -r "$ENV_FILE" ]; then
+    echo "platrixa-worker[$INSTANCE]: env file is not readable: $ENV_FILE" >&2
+    exit 78
+fi
+ENV_PERMS="$("$_PLATRIXA_STAT" -c '%a' "$ENV_FILE" 2>/dev/null || printf '')"
+case "$ENV_PERMS" in
+    ''|*[!0-7]*)
+        echo "platrixa-worker[$INSTANCE]: cannot determine env file permissions; refusing: $ENV_FILE" >&2
+        exit 78
+        ;;
+esac
+if [ $((0$ENV_PERMS & 18)) -ne 0 ]; then
+    echo "platrixa-worker[$INSTANCE]: refusing env file writable by group/others (mode $ENV_PERMS): $ENV_FILE (run: chmod 600 \"$ENV_FILE\")" >&2
+    exit 78
+fi
+ENV_OWNER_UID="$("$_PLATRIXA_STAT" -c '%u' "$ENV_FILE" 2>/dev/null || printf '')"
+RUN_UID="$("$_PLATRIXA_ID_BIN" -u 2>/dev/null || printf '')"
+case "$ENV_OWNER_UID" in ''|*[!0-9]*) ENV_OWNER_UID='' ;; esac
+case "$RUN_UID" in ''|*[!0-9]*) RUN_UID='' ;; esac
+if [ -z "$ENV_OWNER_UID" ] || [ -z "$RUN_UID" ]; then
+    echo "platrixa-worker[$INSTANCE]: cannot determine env file ownership; refusing: $ENV_FILE" >&2
+    exit 78
+fi
+if [ "$ENV_OWNER_UID" != "$RUN_UID" ]; then
+    echo "platrixa-worker[$INSTANCE]: refusing env file not owned by the service user (uid $ENV_OWNER_UID != $RUN_UID): $ENV_FILE" >&2
+    exit 78
+fi
+
+set -a
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+set +a
+
+# --- C-2: configuration loading may not change protected values -------------
+# Fail closed with a diagnostic instead of silently continuing under a
+# configuration-supplied identity, registry or interpreter.
+IFS="$_PLATRIXA_ID_IFS"
+
+_platrixa_guard_protected() {
+    # $1 = variable name, $2 = snapshot expected after sourcing.
+    case "$1" in
+        ''|*[!A-Za-z0-9_]*) return 1 ;;
+    esac
+    eval "_gp_value=\${$1-}"
+    if [ "$_gp_value" != "$2" ]; then
+        echo "platrixa-worker[$_PLATRIXA_ID_INSTANCE]: refusing to start: $ENV_FILE must not set or change the protected variable $1 (instance identity, registry namespace, credential policy and security-critical executables are resolved before configuration is loaded)" >&2
+        return 1
+    fi
+    return 0
+}
+
+_platrixa_verify_env_guard() {
+    _platrixa_guard_protected INSTANCE "$_PLATRIXA_ID_INSTANCE" || return 1
+    _platrixa_guard_protected SUFFIX "$_PLATRIXA_ID_SUFFIX" || return 1
+    _platrixa_guard_protected SERVICE_DIR "$_PLATRIXA_ID_SERVICE_DIR" || return 1
+    _platrixa_guard_protected PLATRIXA_SERVICE_DIR "$_PLATRIXA_ID_SERVICE_DIR" || return 1
+    _platrixa_guard_protected PLATRIXA_CREDENTIAL_REGISTRY_DIR "$_PLATRIXA_ID_REGISTRY_DIR_VAR" || return 1
+    _platrixa_guard_protected PYTHON "$_PLATRIXA_ID_PYTHON" || return 1
+    _platrixa_guard_protected REPO_DIR "$_PLATRIXA_ID_REPO_DIR" || return 1
+    _platrixa_guard_protected PATH "$_PLATRIXA_ID_PATH" || return 1
+    return 0
+}
+
+if ! _platrixa_verify_env_guard; then
+    exit 78
+fi
+
+# Re-establish the lock helpers so a configuration file that defines the same
+# (private) function names cannot replace the ones used for registration.
+if command -v _platrixa_define_lock_helpers >/dev/null 2>&1; then
+    _platrixa_define_lock_helpers 2>/dev/null || true
+fi
+
+if [ ! -r "$KEY_FILE" ]; then
+    echo "platrixa-worker[$INSTANCE]: missing API key file: $KEY_FILE" >&2
+    exit 78
+fi
+
+KEY_PERMS="$("$_PLATRIXA_STAT" -c '%a' "$KEY_FILE" 2>/dev/null || echo '')"
+case "$KEY_PERMS" in
+    600|400) : ;;
+    *)
+        echo "platrixa-worker[$INSTANCE]: refusing a key file with permissions '${KEY_PERMS:-unknown}'" >&2
+        exit 78
+        ;;
+esac
+
+for required_var in \
+    PLATRIXA_API_BASE_URL \
+    PLATRIXA_WORKER_ID \
+    PLATRIXA_WORKER_MODEL_URL \
+    PLATRIXA_WORKER_MODEL_ID
+do
+    eval "required_value=\${$required_var:-}"
+    if [ -z "$required_value" ]; then
+        echo "platrixa-worker[$INSTANCE]: $required_var is not set in $ENV_FILE" >&2
+        exit 78
+    fi
+done
+
+if [ ! -x "$PYTHON" ]; then
+    echo "platrixa-worker[$INSTANCE]: python not found at $PYTHON" >&2
+    exit 78
+fi
+if [ ! -f "$REPO_DIR/scripts/platrixa_outbound_inference_worker.py" ]; then
+    echo "platrixa-worker[$INSTANCE]: worker not found under $REPO_DIR/scripts" >&2
+    exit 78
+fi
+
+# --- F-04 / C-1: credential distinctness (fail closed before any network) ---
+# Two NAMED service instances on this device must never share one worker
+# credential. We compare SHA-256 digests of the *normalized* credential value
+# (never the value itself) through an atomic, lock-protected, per-device
+# registry.
+#
+# C-1 normalization contract (must match the worker exactly):
+#   * The key file is decoded as UTF-8, like
+#     `scripts/platrixa_outbound_inference_worker.py: _read_key_file`.
+#   * Python `str.strip()` is applied, exactly as `_read_key_file` and
+#     `build_config` do, so leading/trailing whitespace is not part of the
+#     effective credential.
+#   * No case folding, Unicode normalization or other transformation is applied.
+#   * The digest is SHA-256 over the UTF-8 encoding of that normalized value.
+#   * An empty normalized value, an interior newline (multi-line credential) or
+#     a NUL byte is rejected rather than normalized away.
+#   * Only digests are ever stored; comparison uses hmac.compare_digest.
+#   * `default` (legacy single-instance) registers best-effort and is never
+#     rejected, so existing single-instance deployments keep starting even if
+#     the registry is unavailable.
+#   * A named instance fails closed on a duplicate, on an unreadable or
+#     malformed registry entry, or if the registry cannot be created.
+# The registry lives under $HOME/.platrixa, i.e. per device: the same
+# credential used on a different phone is not considered a duplicate here.
+REGISTRY_DIR="$_PLATRIXA_ID_REGISTRY_DIR"
+REGISTRY_LOCK="${REGISTRY_DIR}.lock"
+
+_credential_digest() {
+    # Prints the normalized digest. Exit 2 unreadable, 3 not UTF-8,
+    # 4 empty after normalization, 5 multi-line, 6 NUL byte.
+    "$PYTHON" - "$KEY_FILE" <<'PY'
+import hashlib
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, "rb") as handle:
+        raw = handle.read()
+except OSError:
+    sys.exit(2)
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(3)
+if "\x00" in text:
+    sys.exit(6)
+value = text.strip()
+if not value:
+    sys.exit(4)
+if "\n" in value or "\r" in value:
+    sys.exit(5)
+sys.stdout.write(hashlib.sha256(value.encode("utf-8")).hexdigest())
+PY
+}
+
+_registry_lock_acquire() {
+    _platrixa_lock_acquire "$REGISTRY_LOCK" "${PLATRIXA_REGISTRY_LOCK_RETRIES:-100}" "${PLATRIXA_REGISTRY_LOCK_SLEEP:-0.1}"
+}
+
+_registry_lock_release() {
+    _platrixa_lock_release "$REGISTRY_LOCK"
+}
+
+_credential_is_duplicate() {
+    # $1 = our normalized digest.
+    #   0 distinct and registered
+    #   1 an existing registry entry is malformed, unreadable or ambiguous
+    #   2 duplicate credential
+    #   3 the registry directory cannot be created/used
+    #   4 the registry lock stayed busy for the whole bounded wait
+    #   5 the registry entry could not be written
+    #   6 the registry lock could not be acquired safely (fail closed)
+    _our="$1"
+    if ! "$_PLATRIXA_MKDIR" -p "$REGISTRY_DIR" 2>/dev/null; then
+        return 3
+    fi
+    if ! "$_PLATRIXA_CHMOD" 700 "$REGISTRY_DIR" 2>/dev/null; then
+        return 3
+    fi
+    _registry_lock_rc=0
+    _registry_lock_acquire || _registry_lock_rc=$?
+    if [ "$_registry_lock_rc" -eq 2 ]; then
+        return 6
+    fi
+    if [ "$_registry_lock_rc" -ne 0 ]; then
+        return 4
+    fi
+    _state=0
+    for _entry in "$REGISTRY_DIR"/*.hash; do
+        if [ ! -e "$_entry" ]; then
+            continue
+        fi
+        _base="${_entry##*/}"
+        if [ "$_base" = "$INSTANCE.hash" ]; then
+            continue
+        fi
+        if [ -L "$_entry" ] || [ ! -f "$_entry" ] || [ ! -r "$_entry" ]; then
+            _state=1
+            break
+        fi
+        _other="$("$_PLATRIXA_CAT" "$_entry" 2>/dev/null || printf '')"
+        case "$_other" in
+            ''|*[!0-9a-f]*)
+                _state=1
+                break
+                ;;
+        esac
+        if [ "${#_other}" -ne 64 ]; then
+            _state=1
+            break
+        fi
+        if "$PYTHON" -c 'import hmac,sys; sys.exit(0 if hmac.compare_digest(sys.argv[1],sys.argv[2]) else 1)' "$_other" "$_our" 2>/dev/null; then
+            _state=2
+            break
+        fi
+    done
+    if [ "$_state" -eq 0 ]; then
+        _tmp="$REGISTRY_DIR/.$INSTANCE.hash.tmp.$$"
+        if printf '%s\n' "$_our" >"$_tmp" 2>/dev/null; then
+            if "$_PLATRIXA_CHMOD" 600 "$_tmp" 2>/dev/null; then
+                if ! "$_PLATRIXA_MV" -f "$_tmp" "$REGISTRY_DIR/$INSTANCE.hash" 2>/dev/null; then
+                    "$_PLATRIXA_RM" -f "$_tmp" 2>/dev/null || true
+                    _state=5
+                fi
+            else
+                "$_PLATRIXA_RM" -f "$_tmp" 2>/dev/null || true
+                _state=5
+            fi
+        else
+            _state=5
+        fi
+    fi
+    _registry_lock_release || true
+    return "$_state"
+}
+
+if [ ! -r "$KEY_FILE" ]; then
+    echo "platrixa-worker[$INSTANCE]: credential file is not readable: $KEY_FILE" >&2
+    exit 78
+fi
+_cred_lines="$("$_PLATRIXA_GREP" -c '[^[:space:]]' "$KEY_FILE" 2>/dev/null || printf '0')"
+case "$_cred_lines" in ''|*[!0-9]*) _cred_lines=0 ;; esac
+if [ "$_cred_lines" -ne 1 ]; then
+    echo "platrixa-worker[$INSTANCE]: refusing an empty or multi-line credential file: $KEY_FILE" >&2
+    exit 78
+fi
+if _cred_digest="$(_credential_digest)"; then
+    :
+else
+    _cred_digest_rc=$?
+    case "$_cred_digest_rc" in
+        4|5)
+            echo "platrixa-worker[$INSTANCE]: refusing an empty or multi-line credential file: $KEY_FILE" >&2
+            ;;
+        *)
+            echo "platrixa-worker[$INSTANCE]: refusing a malformed credential file (not UTF-8 text): $KEY_FILE" >&2
+            ;;
+    esac
+    exit 78
+fi
+CRED_HASH="$_cred_digest"
+case "$CRED_HASH" in
+    ''|*[!0-9a-f]*)
+        echo "platrixa-worker[$INSTANCE]: cannot compute credential digest; refusing: $KEY_FILE" >&2
+        exit 78
+        ;;
+esac
+if [ "${#CRED_HASH}" -ne 64 ]; then
+    echo "platrixa-worker[$INSTANCE]: credential digest is malformed; refusing: $KEY_FILE" >&2
+    exit 78
+fi
+
+if [ "$INSTANCE" = "default" ]; then
+    if _credential_is_duplicate "$CRED_HASH" >/dev/null 2>&1; then
+        :
+    else
+        log "credential registry: best-effort registration skipped for the legacy default instance"
+    fi
+    else
+        # A lock that could not be acquired safely (code 6) registered nothing
+        # and stole nothing, so the whole check is retried a bounded number of
+        # times before it fails closed. This absorbs a transient contention
+        # window without ever weakening credential uniqueness: the duplicate
+        # comparison is re-run under the lock on every attempt.
+        _duprc=6
+        _reg_attempt=0
+        while [ "$_reg_attempt" -lt 5 ]; do
+            _reg_attempt=$((_reg_attempt + 1))
+            _duprc=0
+            _credential_is_duplicate "$CRED_HASH" || _duprc=$?
+            if [ "$_duprc" -ne 6 ]; then
+                break
+            fi
+            "$_PLATRIXA_SLEEP" 0.05 2>/dev/null || true
+        done
+        if [ "$_duprc" -eq 0 ]; then
+            :
+        else
+            case "$_duprc" in
+                2)
+                    echo "platrixa-worker[$INSTANCE]: refusing to start: this worker credential is already registered to another service instance on this device" >&2
+                    ;;
+                1)
+                    echo "platrixa-worker[$INSTANCE]: refusing to start: a credential registry entry is malformed, unreadable or ambiguous: $REGISTRY_DIR" >&2
+                    ;;
+                3)
+                    echo "platrixa-worker[$INSTANCE]: refusing to start: the credential registry directory cannot be created or used: $REGISTRY_DIR" >&2
+                    ;;
+                4)
+                    echo "platrixa-worker[$INSTANCE]: refusing to start: the credential registry lock stayed busy for the whole bounded wait: $REGISTRY_DIR.lock" >&2
+                    ;;
+                5)
+                    echo "platrixa-worker[$INSTANCE]: refusing to start: the credential registry entry could not be written: $REGISTRY_DIR/$INSTANCE.hash" >&2
+                    ;;
+                *)
+                    echo "platrixa-worker[$INSTANCE]: refusing to start: the credential registry lock could not be acquired safely at $REGISTRY_DIR.lock (its owner record is missing, malformed or not verifiable, so it is not treated as stale)" >&2
+                    ;;
+            esac
+            exit 78
+        fi
+    fi
+
+attempt=1
+while [ "$attempt" -le "$READINESS_ATTEMPTS" ]; do
+    if curl -fsS --max-time 5 "$MODEL_HEALTH_URL" >/dev/null 2>&1; then
+        break
+    fi
+    log "model endpoint not ready at $MODEL_HEALTH_URL (attempt $attempt/$READINESS_ATTEMPTS); waiting ${READINESS_INTERVAL}s"
+    sleep "$READINESS_INTERVAL"
+    attempt=$((attempt + 1))
+done
+
+if [ "$attempt" -gt "$READINESS_ATTEMPTS" ]; then
+    log "model endpoint never became ready; no job will be claimed"
+    exit 75
+fi
+
+MODEL_DIALECT="${PLATRIXA_WORKER_MODEL_DIALECT:-chat}"
+MODEL_TIMEOUT="${PLATRIXA_WORKER_MODEL_TIMEOUT_S:-120}"
+
+if [ "${PLATRIXA_WORKER_DRY_RUN:-0}" = "1" ]; then
+    log "dry run OK: configuration valid and model endpoint reachable (slot_dir=$SLOT_DIR max=$SLOT_MAX)"
+    exit 0
+fi
+
+if [ "${PLATRIXA_WORKER_PRINT_COMMAND:-0}" = "1" ]; then
+    printf '%s\n' \
+        "$PYTHON $REPO_DIR/scripts/platrixa_outbound_inference_worker.py" \
+        "--api-base-url $PLATRIXA_API_BASE_URL" \
+        "--api-key-file $KEY_FILE" \
+        "--worker-id $PLATRIXA_WORKER_ID" \
+        "--model-url $PLATRIXA_WORKER_MODEL_URL" \
+        "--model-id $PLATRIXA_WORKER_MODEL_ID" \
+        "--model-dialect $MODEL_DIALECT" \
+        "--model-timeout $MODEL_TIMEOUT" \
+        "--status-file $STATUS_FILE" \
+        "--slot-dir $SLOT_DIR" \
+        "--slot-max $SLOT_MAX" \
+        "--slot-wait $SLOT_WAIT" \
+        "--verbose"
+    exit 0
+fi
+
+log "starting worker (instance=$INSTANCE id=$PLATRIXA_WORKER_ID model=$PLATRIXA_WORKER_MODEL_ID slot_max=$SLOT_MAX)"
+
+exec >>"$LOG_FILE" 2>&1
+
+exec "$PYTHON" "$REPO_DIR/scripts/platrixa_outbound_inference_worker.py" \
+    --api-base-url "$PLATRIXA_API_BASE_URL" \
+    --api-key-file "$KEY_FILE" \
+    --worker-id "$PLATRIXA_WORKER_ID" \
+    --model-url "$PLATRIXA_WORKER_MODEL_URL" \
+    --model-id "$PLATRIXA_WORKER_MODEL_ID" \
+    --model-dialect "$MODEL_DIALECT" \
+    --model-timeout "$MODEL_TIMEOUT" \
+    --status-file "$STATUS_FILE" \
+    --slot-dir "$SLOT_DIR" \
+    --slot-max "$SLOT_MAX" \
+    --slot-wait "$SLOT_WAIT" \
+    --verbose

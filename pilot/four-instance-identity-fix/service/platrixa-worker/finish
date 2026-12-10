@@ -1,0 +1,154 @@
+#!/bin/sh
+# Platrixa - additive finish script with the same service-local identity contract.
+#
+# H-1: the service directory is derived from this script's own directory, so
+# `finish` cannot be pointed at another instance's service (and therefore
+# cannot rotate another instance's log) by configuration alone.
+
+set -u
+
+HOME_DIR="${HOME:?HOME must be set}"
+
+platrixa_finish_die() {
+    echo "platrixa-worker: $*" >&2
+    exit 78
+}
+
+if ! RUN_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"; then
+    platrixa_finish_die "cannot resolve the script directory from \$0 ($0)"
+fi
+if [ -z "$RUN_DIR" ] || [ ! -d "$RUN_DIR" ]; then
+    platrixa_finish_die "cannot resolve the script directory from \$0 ($0)"
+fi
+
+if [ -n "${PLATRIXA_SERVICE_DIR:-}" ]; then
+    if [ "${PLATRIXA_ALLOW_SERVICE_DIR_OVERRIDE:-0}" != "1" ]; then
+        echo "platrixa-worker: refusing PLATRIXA_SERVICE_DIR=$PLATRIXA_SERVICE_DIR: the service directory is derived from this script ($RUN_DIR) and must not be replaced by configuration. Unset PLATRIXA_SERVICE_DIR (only an isolated test fixture may set PLATRIXA_ALLOW_SERVICE_DIR_OVERRIDE=1)." >&2
+        exit 78
+    fi
+    case "$PLATRIXA_SERVICE_DIR" in
+        *../*|*/..|..)
+            platrixa_finish_die "PLATRIXA_SERVICE_DIR escapes its parent: $PLATRIXA_SERVICE_DIR"
+            ;;
+    esac
+    if [ -L "$PLATRIXA_SERVICE_DIR" ]; then
+        platrixa_finish_die "PLATRIXA_SERVICE_DIR must not be a symlink: $PLATRIXA_SERVICE_DIR"
+    fi
+    if [ ! -d "$PLATRIXA_SERVICE_DIR" ]; then
+        platrixa_finish_die "PLATRIXA_SERVICE_DIR is not a directory: $PLATRIXA_SERVICE_DIR"
+    fi
+    if ! SERVICE_DIR="$(CDPATH= cd -- "$PLATRIXA_SERVICE_DIR" && pwd -P)"; then
+        platrixa_finish_die "cannot canonicalize PLATRIXA_SERVICE_DIR: $PLATRIXA_SERVICE_DIR"
+    fi
+    if [ -z "$SERVICE_DIR" ] || [ ! -d "$SERVICE_DIR" ]; then
+        platrixa_finish_die "cannot canonicalize PLATRIXA_SERVICE_DIR: $PLATRIXA_SERVICE_DIR"
+    fi
+else
+    SERVICE_DIR="$RUN_DIR"
+fi
+
+# F-4: the same canonical service-directory binding as `run`. The resolver is
+# never selected by configuration; an external PLATRIXA_IDENTITY_LIB is refused
+# unless an isolated fixture opts in, and then it must be service-local.
+_platrixa_finish_identity_lib_ok() {
+    _fil_path="$1"
+    [ -n "$_fil_path" ] || return 1
+    [ -L "$_fil_path" ] && return 1
+    [ -f "$_fil_path" ] && [ -r "$_fil_path" ] || return 1
+    [ "${_fil_path##*/}" = "platrixa_instance_identity.sh" ] || return 1
+    if ! _fil_dir="$(CDPATH= cd -- "$(dirname -- "$_fil_path")" && pwd -P)"; then
+        return 1
+    fi
+    if ! _fil_top="$(CDPATH= cd -- "$SERVICE_DIR" && pwd -P)"; then
+        return 1
+    fi
+    if ! _fil_parent="$(CDPATH= cd -- "$SERVICE_DIR/.." && pwd -P)"; then
+        return 1
+    fi
+    if ! _fil_grand="$(CDPATH= cd -- "$SERVICE_DIR/../.." && pwd -P)"; then
+        return 1
+    fi
+    [ "$_fil_top" != "/" ] || return 1
+    [ "$_fil_dir" = "$_fil_top" ] && return 0
+    [ "$_fil_dir" = "$_fil_top/identity" ] && return 0
+    if [ "$_fil_parent" != "/" ] && [ "$_fil_dir" = "$_fil_parent" ]; then
+        return 0
+    fi
+    if [ "$_fil_grand" != "/" ] && [ "$_fil_dir" = "$_fil_grand" ]; then
+        return 0
+    fi
+    if [ "$_fil_parent" != "/" ] && [ "$_fil_dir" = "$_fil_parent/identity" ]; then
+        return 0
+    fi
+    if [ "$_fil_grand" != "/" ] && [ "$_fil_dir" = "$_fil_grand/identity" ]; then
+        return 0
+    fi
+    return 1
+}
+
+if [ -n "${PLATRIXA_IDENTITY_LIB:-}" ]; then
+    if [ "${PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE:-0}" != "1" ]; then
+        echo "platrixa-worker: refusing PLATRIXA_IDENTITY_LIB=$PLATRIXA_IDENTITY_LIB: the identity resolver is resolved from the canonical service directory ($SERVICE_DIR), not from configuration. Unset it (only an isolated test fixture may set PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE=1)." >&2
+        exit 78
+    fi
+    if ! _platrixa_finish_identity_lib_ok "$PLATRIXA_IDENTITY_LIB"; then
+        echo "platrixa-worker: refusing PLATRIXA_IDENTITY_LIB=$PLATRIXA_IDENTITY_LIB: it is not a regular resolver file inside the canonical service directory ($SERVICE_DIR)" >&2
+        exit 78
+    fi
+    IDENTITY_LIB="$PLATRIXA_IDENTITY_LIB"
+else
+    IDENTITY_LIB=""
+    for candidate in \
+        "$SERVICE_DIR/platrixa_instance_identity.sh" \
+        "$SERVICE_DIR/identity/platrixa_instance_identity.sh" \
+        "$SERVICE_DIR/../identity/platrixa_instance_identity.sh" \
+        "$SERVICE_DIR/../../identity/platrixa_instance_identity.sh"; do
+        if _platrixa_finish_identity_lib_ok "$candidate"; then
+            IDENTITY_LIB="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "$IDENTITY_LIB" ]; then
+    echo "platrixa-worker: identity resolver not found inside the canonical service directory: $SERVICE_DIR" >&2
+    exit 78
+fi
+
+PLATRIXA_IDENTITY_LIBRARY=1
+# shellcheck disable=SC1090
+. "$IDENTITY_LIB"
+SERVICE_DIR="$SERVICE_DIR"
+export SERVICE_DIR PLATRIXA_SERVICE_DIR
+if ! platrixa_resolve_instance; then
+    exit 78
+fi
+# Publish the canonical service directory resolved from $0.
+PLATRIXA_SERVICE_DIR="$SERVICE_DIR"
+export PLATRIXA_SERVICE_DIR
+
+if [ "$INSTANCE" = "default" ]; then
+    SUFFIX=""
+else
+    SUFFIX="-$INSTANCE"
+fi
+
+LOG_DIR="${PLATRIXA_LOG_DIR:-$HOME_DIR/.platrixa/logs}"
+LOG_FILE="${PLATRIXA_LOG_FILE:-$LOG_DIR/worker$SUFFIX.log}"
+MAX_BYTES="${PLATRIXA_LOG_MAX_BYTES:-5242880}"
+
+code="${1:-0}"
+
+if [ -f "$LOG_FILE" ]; then
+    size="$(wc -c < "$LOG_FILE" | tr -d ' ')"
+    if [ -n "$size" ] && [ "$size" -gt "$MAX_BYTES" ]; then
+        mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+    fi
+fi
+
+case "$code" in
+    0|130) ;;
+    78) sleep "${PLATRIXA_CONFIG_BACKOFF_S:-60}" ;;
+    *) sleep "${PLATRIXA_RESTART_BACKOFF_S:-10}" ;;
+esac
+
+exit 0

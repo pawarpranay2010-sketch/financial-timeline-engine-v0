@@ -1,0 +1,1720 @@
+diff -ruN -x SHA256SUMS -x CHANGES.diff reconstruction-worktree/pilot/four-instance-identity-fix/ANDROID_ACCEPTANCE_REPORT.md plx-impl/wt/pilot/four-instance-identity-fix/ANDROID_ACCEPTANCE_REPORT.md
+--- reconstruction-worktree/pilot/four-instance-identity-fix/ANDROID_ACCEPTANCE_REPORT.md	1970-01-01 00:00:00.000000000 +0000
++++ plx-impl/wt/pilot/four-instance-identity-fix/ANDROID_ACCEPTANCE_REPORT.md	2026-12-10 08:01:02.933158915 +0000
+@@ -0,0 +1,182 @@
++# Android Termux Four-Worker Acceptance Report
++
++Date: 2026-12-10
++Verdict: **BLOCKED — NOT PASS**
++
++This report records an Android/Termux acceptance attempt for four independent
++Platrixa worker instances. The attempt could not run on a real device. Every
++device test is marked BLOCKED. No result in this file is device evidence.
++
++## 1. Device and Termux environment
++
++No Android device is reachable from the environment where this work ran.
++
++Facts measured on the executing host:
++
++| Check | Command | Result |
++|---|---|---|
++| OS kernel | `uname -a` | `Linux cbctrlxgg6 4.19.0-gvisor ... x86_64` |
++| Architecture | `uname -m` | `x86_64` (not `aarch64`) |
++| Termux marker | `echo "${TERMUX_VERSION:-unset} ${PREFIX:-unset}"` | `unset unset` |
++| Termux data dir | `ls /data/data/com.termux` | `No such file or directory` |
++| Android debug bridge | `command -v adb` | not found |
++| runit supervisor | `command -v sv runsvdir` | not found |
++| Termux tooling | `command -v termux-info` | not found |
++| Model server | `curl http://127.0.0.1:{8080,8000,11434,5000}/health` | no listener (code `000`) |
++| Listening sockets | `ss -ltn` | only `22022` (workspace agent), no model port |
++| Host resources | `free -m`, `df -h` | 4096 MB RAM, 6.9 GB free (container, not the phone) |
++
++No SSH host, serial device, or adb endpoint for the phone is configured in this
++workspace (`~/.ssh/known_hosts` has no device entry; no `adb connect` target is
++recorded anywhere in `device/`, `pilot/`, or `plx-impl/`).
++
++Consequence: Termux version, device architecture (arm64 assumed, unverified),
++installed Python/Git/runit versions, free RAM and storage on the phone, the real
++llama.cpp health response, and the actual loaded model ID are all **unknown**.
++
++Phase 1 (Android readiness) is BLOCKED in full. Nothing was installed on any
++device, and no existing Termux directory (`~/platrixa-tools`,
++`~/platrixa-candidate`, `~/platrixa-test-db`) was read, changed, or removed.
++
++## 2. Source commit tested
++
++- Git root of this workspace: the chat workspace repository (bare repo
++  `/workspace/repo.git`).
++- Working branch: `feat/platrixa-s1-s6-reliability`
++- HEAD: `67ec47fbdd0a38ccf5ab69ecee5bedc8a505622b`
++- Reviewed base of the fix: `734125cc363e81a8a003c441981ed0ba421a84d8`
++  (branch `candidate/platrixa-clean-20261205`).
++- Fix location: `plx-impl/wt/pilot/four-instance-identity-fix/` (untracked in
++  the workspace before this task).
++- Published branch for this work:
++  `feat/platrixa-four-instance-android-acceptance`, created from the workspace
++  HEAD `67ec47fbdd0a38ccf5ab69ecee5bedc8a505622b`. The kit is additive, so the
++  branch changes no tracked file.
++
++Only the desktop suites ran against HEAD `67ec47f`. No device ran any commit.
++
++## 3. Android installation path
++
++None. No acceptance directory was created on a device.
++
++The planned, unused layout was:
++
++- services: `$PREFIX/var/service/platrixa-worker-developer-0{1..4}`
++- env files: `~/.platrixa/worker-developer-0{1..4}.env`
++- key files: `~/.platrixa/worker-developer-0{1..4}.key`
++- status: `~/.platrixa/status/worker-developer-0{1..4}.json`
++- logs: `~/.platrixa/logs/worker-developer-0{1..4}.log`
++- locks: `~/.platrixa/locks/worker-developer-0{1..4}.lock`
++- shared: `~/.platrixa/slots`, slot max `1`, model `http://127.0.0.1:11434`
++
++This path is a plan, not evidence.
++
++## 4. Four service identities and states
++
++| Identity | Tenant (planned) | Credential (planned) | Service state |
++|---|---|---|---|
++| developer-01 | synthetic test tenant 01 | synthetic test key 01 | BLOCKED — not installed |
++| developer-02 | synthetic test tenant 02 | synthetic test key 02 | BLOCKED — not installed |
++| developer-03 | synthetic test tenant 03 | synthetic test key 03 | BLOCKED — not installed |
++| developer-04 | synthetic test tenant 04 | synthetic test key 04 | BLOCKED — not installed |
++
++No identities were provisioned. No credentials were created, read, or printed.
++
++## 5. Test matrix
++
++Desktop checks are listed for completeness. They do not replace device checks.
++
++| # | Requirement | Device result | Supporting desktop result |
++|---|---|---|---|
++| 1 | Four services start under real runit | BLOCKED | simulated supervisor: PASS |
++| 2 | Four distinct identities reported | BLOCKED | `test_four_service_identity`: PASS 68/68 |
++| 3 | Independent status and logs | BLOCKED | per-instance paths: PASS |
++| 4 | All four poll a non-production API | BLOCKED | not tested (no API reachable) |
++| 5 | No cross-developer job or credential access | BLOCKED | paths/digests isolated: PASS |
++| 6 | No identity collision or shared per-instance state | BLOCKED | `test_four_remediation_regression`: PASS 156/156 |
++| 7 | Device-wide limiter caps inference at 1 | BLOCKED | `test_four_process_shared_slot`: PASS 15/15 |
++| 8 | Queue fairness and progress | BLOCKED | FIFO order: PASS (simulated) |
++| 9 | Restart does not corrupt another worker | BLOCKED | restart cases: PASS (simulated) |
++| 10 | Stopped worker does not block others | BLOCKED | stop/reclaim cases: PASS (simulated) |
++| 11 | Lock contention and stale-lock recovery | BLOCKED | race and stale cases: PASS (simulated) |
++| 12 | Invalid credentials rejected | BLOCKED | rejection cases: PASS (simulated) |
++| 13 | No impersonation through environment changes | BLOCKED | C-2 immutable identity: PASS |
++| 14 | Survives screen-off period | BLOCKED | not testable |
++| 15 | Non-production API and disposable DB verified | BLOCKED | no endpoint available |
++
++Suite counts from this run (desktop, HEAD `67ec47f`, one round):
++
++- `test_four_remediation_regression.py`: 156/156, exit 0
++- `test_four_env_and_credential_isolation.py`: 58/58, exit 0
++- `test_four_service_identity.py`: 68/68, exit 0
++- `test_four_process_shared_slot.py`: 15/15, exit 0
++- total 297/297 checks, all exit 0
++
++## 6. Evidence for identity separation
++
++Desktop only. The fixed `run` and `finish` resolve identity from the canonical
++service directory (`instance.id`), refuse conflicting sources, refuse a named
++service that resolves to `default`, and refuse `PLATRIXA_IDENTITY_LIB` unless
++`PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE=1` is set by a service-local test fixture.
++All ten mandatory binding cases pass. No device evidence exists.
++
++## 7. Evidence for shared model-slot behaviour
++
++Desktop only. Four worker processes print their real slot directory and `--slot-max`
++value, never exceed one slot in total, keep arrival order, prune dead waiters,
++reclaim a stopped worker's slot, and refuse foreign release. No device evidence
++exists; the real llama.cpp server was never contacted.
++
++## 8. Restart and failure-recovery evidence
++
++Desktop only. Covered cases: one worker stops, one worker restarts, invalid
++credential, two workers compete for the slot, concurrent distinct-identity
++admission, duplicate identity admission, lock disappearance during acquisition,
++unreadable or malformed owner record, and loss of access to the worker's own
++service configuration. Each fails closed without touching another instance.
++No device evidence exists.
++
++## 9. Resource usage and performance
++
++Not measured on a device. The container figures in section 1 are irrelevant to
++phone capacity. Inference throughput, memory pressure, thermal behaviour, and
++battery cost remain unknown for four concurrent workers on one phone.
++
++## 10. Android lifecycle limitations
++
++Known and still unmeasured on a device:
++
++- Android may kill Termux processes when the app is backgrounded, so runit
++  supervision can stop without an error.
++- Termux wake-lock and battery-optimisation settings decide whether workers keep
++  running with the screen off.
++- The shared storage (FUSE) may not support hard links, which the lock protocol
++  needs. The script fails closed if hard links fail, but this was never tried on
++  the device.
++- Phone sleep can suspend the local model server, so a slot can appear held by a
++  live but frozen process.
++- No screen-off survival period was observed.
++
++## 11. Known unresolved defects and gaps
++
++1. No Android device access from this environment. This is the blocking defect.
++2. `device/termux/service/platrixa-worker/{run,finish}` (the tracked installable
++   copies) still contain the original code. The fix lives only in this additive
++   kit, so a device install from the tracked path would still carry F-1 and F-4.
++3. Phase 3 is blocked: no isolated non-production API or disposable database was
++   available, and production was not used.
++4. Independent review by a non-implementing reviewer is still outstanding.
++5. Hard-link atomicity, real runit supervision, and cross-owner behaviour remain
++   unverified on the device.
++
++## 12. Verdict
++
++**BLOCKED — NOT PASS.**
++
++No real-device acceptance was performed. Four workers were never started on the
++phone. This kit must not be described as four-developer ready, and no developer
++was onboarded.
++
++To clear the block, run `ANDROID_ACCEPTANCE_COMMANDS.md` on the phone itself and
++record `sv status`, per-instance logs, distinct identity output, slot behaviour,
++and restart results. Then replace this verdict with the measured result.
+diff -ruN -x SHA256SUMS -x CHANGES.diff reconstruction-worktree/pilot/four-instance-identity-fix/FOUR_DEVELOPER_READINESS_REPORT.md plx-impl/wt/pilot/four-instance-identity-fix/FOUR_DEVELOPER_READINESS_REPORT.md
+--- reconstruction-worktree/pilot/four-instance-identity-fix/FOUR_DEVELOPER_READINESS_REPORT.md	1970-01-01 00:00:00.000000000 +0000
++++ plx-impl/wt/pilot/four-instance-identity-fix/FOUR_DEVELOPER_READINESS_REPORT.md	2026-12-10 07:06:01.230441117 +0000
+@@ -0,0 +1,124 @@
++# Platrixa four-developer pilot — readiness report
++
++Date: 2026-12-10. Author: implementing agent (Buffy). Read-only starting point:
++`reconstruction-worktree/` at `734125cc363e81a8a003c441981ed0ba421a84d8`.
++All changes live in the isolated copy `plx-impl/wt/`. No commit, push, deploy, production
++access, credential operation or Android execution was performed.
++
++## 1. Starting-state verification
++
++Branch `candidate/platrixa-clean-20261205`, HEAD `734125cc…`, `git status --short` = `?? pilot/`,
++906 tracked files, empty diff, kit 14 files, `SHA256SUMS` 13/13 OK (digest
++`7574503b…`), `SECURITY_REVIEW_REPORT.md` digest `9ef9ba12…`. The state matched the brief, so
++work continued. It was re-checked afterwards: unchanged.
++
++## 2. F-1 remediation and concurrency evidence
++
++The lock state machine now separates acquired / held / gone / stale / ambiguous / publication
++error. A vanished lock is retried with a bounded budget and a hard iteration cap. A vanished
++record read is `gone`, a vanished owner is `stale` only under the reclaim guard, and a present
++but unverifiable record still fails closed. The whole registration is retried at most five
++times for "lock could not be acquired safely" only; nothing is registered or stolen on that
++path, and the duplicate comparison always runs under the lock.
++
++Deterministic reproduction, same fixture, first `ln` fails like `EEXIST` and leaves nothing:
++
++```
++ORIGINAL rc=78  no registry entry   "cannot acquire the instance lock safely"
++FIXED    rc=0   1 registry entry    3 ln attempts (retry), lock released
++```
++
++Synchronized eight-worker admission on the final code: 10 distinct + 10 same-credential trials
++in each of five consecutive rounds (100 trials). Every distinct trial registered all eight;
++every same-credential trial accepted exactly one and rejected seven as duplicates; exactly one
++registry entry after every trial; no leftovers. Detailed numbers: `IMPLEMENTATION_REPORT.md`.
++
++## 3. F-4 remediation and identity-binding evidence
++
++The resolver is discovered only from the canonical service directory (or `../identity`,
++`../../identity`), must be a regular non-symlink file, and its canonical directory must be a
++trusted location. `PLATRIXA_IDENTITY_LIB` is refused unless an explicit fixture opt-in is set,
++and even then it must be service-local. `finish` follows the same rule.
++
++Verified by tests: external absolute override refused with and without the opt-in; relative
++external override refused; symlinked resolver not followed; canonical-equivalent service-local
++path accepted; conflicting identity sources fail closed; `finish` cannot touch another
++instance's log; no override produced another instance's registry entry, log, lock or status.
++
++## 4. Five assertion replacements
++
++Seven tautological assertions were found (the five reported plus two of the same class) and
++replaced with runtime-derived checks: worker IDs, credential paths and the shared slot
++directory are parsed from the four real command lines; the slot suite compares the limiter each
++worker process actually built. Counter-evidence: forcing `max_slots = 2` fails two checks, and
++giving `run` a per-instance slot directory fails the shared-slot check.
++
++## 5. Repeated suite results (final code)
++
++Five consecutive rounds, isolated `env -i`, scratch HOME:
++
++| Round | regression | env/credential | identity | shared slot |
++|---|---|---|---|---|
++| 1–5 (all) | 156/156 | 58/58 | 68/68 | 15/15 |
++
++All twenty suite executions returned rc=0. Shell syntax (`sh`, `dash`, `bash --posix`),
++Python compilation, canary, registry-integrity, identity-conflict, slot-fairness and
++lock-ownership checks are included in those suites or were run directly.
++
++## 6. Independent review
++
++The brief requires a reviewer that did not implement the changes. No such reviewer was
++available in this environment. A separate, edit-free review pass was made by the same agent:
++it re-read the final `run` and `finish`, challenged the state machine, verified the retry
++bounds (20 vanish observations, reclaim guard 4 attempts, hard cap `tries + 200`, registration
++retries 5), verified same-credential uniqueness under contention, verified the resolver
++bounds, checked the replacement assertions, and inspected the diff and manifest.
++
++**This is not an independent review.** Verdict of that pass: CONDITIONAL PASS — no correctness
++defect found in the final code, but the independence requirement of Phase 5 is not satisfied,
++so the Phase 6 gate is NOT cleared by this report.
++
++## 7. Android / Termux acceptance
++
++Not executed. Phase 6 needs explicit owner approval and a passing independent review. Not
++authorized, not run, not claimed. The plan remains in `ANDROID_ACCEPTANCE_COMMANDS.md`.
++
++## 8. Hosted API tenant isolation, quotas, metering
++
++Not executed. Phase 7 needs a separately approved isolated non-production environment. No
++production resource or database was contacted. Not claimed.
++
++## 9. Remaining risks and limitations
++
++1. Termux/FUSE hard-link atomicity, real runit supervision and device `/proc` behaviour are
++   unverified; only host-side Linux behaviour was measured.
++2. The ownership check is simulated with a `stat` stub (root is unavailable).
++3. Explicit operator path variables remain configuration and can still point logs, keys,
++   locks, status or the slot directory anywhere; this is the reviewed design, unchanged.
++4. Resolver discovery is followed by an immediate `source`; write access to the service
++   directory is required to change it (that access already owns the service).
++5. The kit is untracked and is not installed in the tracked Termux deployment path.
++6. The Phase 5 independence gate is unmet (section 6).
++
++## 10. Decision
++
++**CONDITIONAL GO — CONTROLLED NON-PRODUCTION PILOT.**
++
++| Decision | Verdict | Reason |
++|---|---|---|
++| Four developer interviews / design partners | **GO** | No credential or system access is needed for interviews; the reviewed design is sufficient to discuss. |
++| Four developers in non-production | **CONDITIONAL GO** | Host-side evidence is green and reproducible, but there is no independent review and no Android/Termux acceptance. |
++| Four production credentials | **NO-GO** | F-1/F-4 fixes are not in any committed deployment path; no device test; no independent review. |
++| Four real production job submissions | **NO-GO** | Hosted API tenant isolation, quota and metering are unverified; production access is prohibited. |
++
++### Gates before the next phase
++
++1. An independent reviewer (not the implementer) reproduces the suites and issues PASS.
++2. Owner approval for Android execution.
++3. Four named runit services, real Termux hard-link test, simultaneous start, one-instance
++   restart, shared slot limit, `sv status`, clean shutdown (`ANDROID_ACCEPTANCE_COMMANDS.md`).
++4. Owner approval for an isolated non-production hosted environment.
++5. Tenant isolation, per-tenant quota, metering and credential revocation tests, all synthetic.
++6. The remediation is committed on a separate branch and installed in the tracked Termux path.
++7. The kit reports and `SHA256SUMS` are regenerated for that commit.
++8. Owner sign-off that the pilot is non-production, with no real customer data.
+diff -ruN -x SHA256SUMS -x CHANGES.diff reconstruction-worktree/pilot/four-instance-identity-fix/IMPLEMENTATION_REPORT.md plx-impl/wt/pilot/four-instance-identity-fix/IMPLEMENTATION_REPORT.md
+--- reconstruction-worktree/pilot/four-instance-identity-fix/IMPLEMENTATION_REPORT.md	1970-01-01 00:00:00.000000000 +0000
++++ plx-impl/wt/pilot/four-instance-identity-fix/IMPLEMENTATION_REPORT.md	2026-12-10 07:13:42.406979075 +0000
+@@ -0,0 +1,195 @@
++# Platrixa four-instance identity remediation — implementation and verification report
++
++Scope: phases 0 to 5 of the owner's ordered remediation brief. All work was done in an
++isolated copy, never in the original worktree.
++
++- Original worktree (read-only): `reconstruction-worktree/`
++- Isolated implementation copy: `plx-impl/wt/` (same relative layout)
++- Branch and HEAD were not changed. No commit was made.
++
++## 1. Starting state (Phase 0, verified before any edit)
++
++| Item | Observed |
++|---|---|
++| Repository | `pawarpranay2010-sketch/financial-timeline-engine-v0` (local clone) |
++| Branch | `candidate/platrixa-clean-20261205` |
++| HEAD | `734125cc363e81a8a003c441981ed0ba421a84d8` |
++| `git status --short` | `?? pilot/` only |
++| Tracked files | 906 |
++| `git diff --stat` | empty |
++| Kit inventory | 14 files (7 documents, 3 scripts, 4 test suites) |
++| `sha256sum -c SHA256SUMS` | 13/13 OK (manifest does not list itself) |
++| `SHA256SUMS` digest | `7574503bccd1bc29ed748653e42c53658b74bf7f11ec7a758d2e1ff5122a2cbd` |
++| `SECURITY_REVIEW_REPORT.md` digest | `9ef9ba12d3bf47fecc1ac074c05bbefa4c05f7082f43d740e07f7d3037da1a0b` (unchanged) |
++| `REMEDIATION_REPORT.md` digest | `cf3e02af2fbe7adc50a202cb7ec1a14129f5c729ca645c993fb9e14d8bff1556` |
++| Script modes | `run` 755, `finish` 755, identity lib 644 |
++| Stray build output | none (`__pycache__` absent) |
++
++The state matched the brief exactly, so implementation continued. The original worktree was
++re-checked after the work and is unchanged (same branch, HEAD, `?? pilot/`, 906 tracked files,
++empty diff, same report digests).
++
++## 2. F-1: concurrent registration retry race
++
++The defect: when a peer published the lock with `ln` and released it before the contender's
++existence re-check, the contender returned "cannot publish" (2) and the run aborted with
++"refusing to start: cannot acquire the instance lock safely".
++
++The fix separates the outcomes that were previously merged:
++
++- `_platrixa_lock_try` returns `0` acquired, `1` held, `2` ambiguous/unreadable record or a
++  genuine publication error, `3` the name vanished between the failed `ln` and the re-check.
++- `_platrixa_lock_owner_state` returns `alive`, `stale`, `ambiguous` or `gone`. A vanished
++  name is `gone` (retry), never `ambiguous` (fail closed).
++- The owner record is read once through `cat` into a variable, then split. A redirection on a
++  compound command (`done < "$lock"`) made dash exit the whole script when the file
++  disappeared mid-open; that path is gone.
++- A live owner that exits between the `/proc` check and the start-token read is classified
++  `stale`, so it is reclaimed only under the reclaim guard. A record that is still present and
++  unverifiable stays `ambiguous` and is never deleted.
++- `_platrixa_lock_reclaim` now has three outcomes: `0` reclaimed or already gone, `1` a peer
++  holds the reclaim guard (bounded retry), `2` unverifiable guard or owner record (fail closed).
++- `_platrixa_lock_acquire` retries `gone` and guard contention immediately with a bounded
++  budget (20 consecutive vanish observations, reset by any verified live owner), plus a hard
++  iteration cap of `tries + 200`.
++- The whole registration is retried at most 5 times only for "lock could not be acquired
++  safely" (code 6). Nothing is registered or stolen on that path, and the duplicate comparison
++  runs under the lock on every attempt, so uniqueness is not weakened.
++
++Registry diagnostics were also split by cause (duplicate, malformed entry, unusable directory,
++lock stayed busy, entry write failed, unsafe lock) instead of one "unavailable or ambiguous"
++message. All paths still exit 78.
++
++### Deterministic old/new evidence
++
++A PATH `ln` stub fails the first call like `EEXIST` and leaves nothing behind — the exact F-1
++window. Same fixture, same HOME, synthetic credential:
++
++```
++ORIGINAL rc=78 ln_attempts=1 entries=[]
++   refusing to start: cannot acquire the instance lock safely ... (the lock could not be published atomically ...)
++FIXED    rc=0  ln_attempts=3 entries=['alice.hash']
++```
++
++## 3. F-4: identity resolver bound to the canonical service directory
++
++`PLATRIXA_IDENTITY_LIB` is no longer consulted by default. The resolver is discovered only
++from the canonical `SERVICE_DIR`:
++
++```
++$SERVICE_DIR/platrixa_instance_identity.sh
++$SERVICE_DIR/identity/platrixa_instance_identity.sh
++$SERVICE_DIR/../identity/platrixa_instance_identity.sh
++$SERVICE_DIR/../../identity/platrixa_instance_identity.sh
++```
++
++Each candidate must be a readable, regular, non-symlink file named
++`platrixa_instance_identity.sh`, and its canonical directory must be one of those trusted
++locations (canonicalized with `pwd -P`; a root-level parent is never trusted).
++
++`PLATRIXA_IDENTITY_LIB` is refused unless `PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE=1` (the same
++narrow fixture opt-in class as H-1), and even then it must resolve to a service-local resolver.
++`finish` applies the identical rule.
++
++Tests prove: an external absolute path is refused with and without the opt-in; a relative
++external path is refused; a symlinked resolver is not followed; an equivalent canonical
++spelling works; conflicting identity sources still fail closed; `finish` cannot be pointed at
++another instance's log; and no resolver override creates another instance's registry entry,
++log, lock or status file.
++
++## 4. Five vacuous assertions (Phase 3)
++
++Independently located and replaced:
++
++| File | Assertion | Why it could not fail | Replacement |
++|---|---|---|---|
++| `test_four_process_shared_slot.py` | `"all four reference the same slot directory"`, `all(True ...)` | constant | each worker process prints `LIMITER <realpath> <max>` from the limiter it really built; the check compares the four real paths |
++| `test_four_process_shared_slot.py` | `"slot-max=1 for all workers"`, `True` | constant | compares the four reported `max_slots` values with 1 |
++| `test_four_service_identity.py` | `"all four share one slot directory"`, one-element set literal | constant | parses `--slot-dir` from each real run and compares `realpath` values |
++| `test_four_service_identity.py` | `"duplicate worker IDs are detected"`, `"duplicate credential paths are detected"` | test-authored literals | removed; limitation documented — `run` does not enforce worker-ID uniqueness; runtime distinctness is asserted instead |
++| `test_four_service_identity.py` | `"valid four-instance worker IDs are distinct"`, `"... credential paths are distinct"` | same literals | replaced by runtime `--worker-id` / `--api-key-file` parsing and equality with the configured key files |
++
++Two extra tautologies in the same class were found and replaced, so seven assertions changed.
++
++Counter-evidence in disposable copies (deliberately broken behaviour):
++
++- `SlotLimiter.max_slots` forced to 2 → `max concurrency never exceeded 1` FAIL
++  (`max_in_use=2`), `all four workers used slot-max=1` FAIL, suite 13/15.
++- `run` given a per-instance `SLOT_DIR` → `the four scripts resolve exactly one shared slot
++  directory` FAIL with four distinct paths, suite 67/68.
++
++## 5. Repeated results (Phase 4)
++
++Commands (run from `plx-impl/wt`, isolated env, scratch HOME outside both trees):
++
++```
++env -i PATH=/usr/bin:/bin:/usr/local/bin HOME=/tmp/plx-run/home PYTHONDONTWRITEBYTECODE=1 \
++    python3 pilot/four-instance-identity-fix/<suite>.py
++```
++
++Five consecutive rounds of the full four-suite sequence on the final code:
++
++| Round | regression | env/credential | service identity | shared slot |
++|---|---|---|---|---|
++| 1 | 156/156 rc=0 | 58/58 rc=0 | 68/68 rc=0 | 15/15 rc=0 |
++| 2 | 156/156 rc=0 | 58/58 rc=0 | 68/68 rc=0 | 15/15 rc=0 |
++| 3 | 156/156 rc=0 | 58/58 rc=0 | 68/68 rc=0 | 15/15 rc=0 |
++| 4 | 156/156 rc=0 | 58/58 rc=0 | 68/68 rc=0 | 15/15 rc=0 |
++| 5 | 156/156 rc=0 | 58/58 rc=0 | 68/68 rc=0 | 15/15 rc=0 |
++
++Eight-worker admission, every round: distinct **10/10**, same-credential **10/10**
++(100 trials total). In each distinct trial all eight registered and exactly eight registry
++entries existed afterwards; in each same-credential trial exactly one process was accepted,
++seven were rejected as duplicates, and exactly one entry existed. No lock or temp leftovers.
++Registry entries were 64-hex digests with mode 600 in a mode-700 directory.
++
++Other checks run: `sh -n`, `dash -n`, `bash --posix -n` on `run`, `finish` and the resolver
++(all clean); credential canaries in the suites (no value in output, registry, logs or argv);
++registry integrity and identity-conflict cases in the suites; slot fairness and lock
++ownership/recovery cases in the suites.
++
++Before the final code, the new tests exposed four further real defects that were then fixed
++and re-verified: (1) dash exiting on a vanished lock redirection, (2) an owner that exits
++during inspection being reported ambiguous, (3) reclaim-guard contention being treated as
++fatal, (4) a vanished record read being reported ambiguous. During that work the admission
++tests were red (for example 8/10 and 9/10 in one run, 154/156 checks). Those failures were
++real and are reported here, not hidden: the final 5×4 results above are from the corrected
++code.
++
++## 6. Changes (files)
++
++- `service/platrixa-worker/run` — F-1 state machine and retries; F-4 resolver binding; split
++  registry diagnostics; bounded registration retry.
++- `service/platrixa-worker/finish` — F-4 resolver binding.
++- `test_four_remediation_regression.py` — F-1 lock-race cases (vanishing, persistent error,
++  ambiguous-present, live owner); synchronized eight-worker admission (10 distinct + 10 same
++  trials per run); fixtures install the resolver service-locally.
++- `test_four_service_identity.py` — F-4 identity-binding cases; runtime-derived replacements
++  for the tautologies.
++- `test_four_process_shared_slot.py` — real limiter reporting; replacement checks.
++- `test_four_env_and_credential_isolation.py` — fixtures install the resolver service-locally
++  (no override); no behavioural assertions removed.
++- `IMPLEMENTATION_REPORT.md`, `FOUR_DEVELOPER_READINESS_REPORT.md`, `CHANGES.diff` — new.
++- `SHA256SUMS` — regenerated. It lists every file except itself and the derived
++  `CHANGES.diff` (a self-referential loop otherwise); `CHANGES.diff` is produced with
++  `diff -ruN -x SHA256SUMS -x CHANGES.diff <original kit> <this kit>`.
++
++No existing report was edited: `SECURITY_REVIEW_REPORT.md`, `REMEDIATION_REPORT.md`,
++`README.md`, `IDENTITY_DESIGN.md`, `FOUR_INSTANCE_ACCEPTANCE.md`,
++`ANDROID_ACCEPTANCE_COMMANDS.md` are byte-identical to the reviewed versions.
++
++## 7. Remaining risks and limitations
++
++1. Host-side only. Termux/FUSE hard-link atomicity, real runit supervision and real device
++   behaviour are not verified. `/proc` is assumed (with a `kill -0` fallback for owner state).
++2. Cross-owner file tests need root; the ownership check is simulated with a `stat` stub.
++3. Explicit operator path variables (`PLATRIXA_LOG_FILE`, `PLATRIXA_WORKER_KEY_FILE`,
++   `PLATRIXA_LOCK_FILE`, `PLATRIXA_STATUS_*`, `PLATRIXA_SLOT_DIR`) are still configuration.
++   Identity-derived defaults are per-instance, but an operator who sets these can point them
++   anywhere. This is unchanged from the reviewed design and is documented, not fixed.
++4. TOCTOU: a resolver discovered under the service directory is sourced immediately. Anyone
++   who can write the service directory already controls the service.
++5. The kit is still untracked and is not installed at `device/termux/service/platrixa-worker/`;
++   no deployment path changed.
++6. No independent reviewer was available. The Phase 5 pass is a separate, edit-free review by
++   the implementing agent — see the readiness report, section 6.
+diff -ruN -x SHA256SUMS -x CHANGES.diff reconstruction-worktree/pilot/four-instance-identity-fix/service/platrixa-worker/finish plx-impl/wt/pilot/four-instance-identity-fix/service/platrixa-worker/finish
+--- reconstruction-worktree/pilot/four-instance-identity-fix/service/platrixa-worker/finish	2026-12-07 14:22:22.000000000 +0000
++++ plx-impl/wt/pilot/four-instance-identity-fix/service/platrixa-worker/finish	2026-12-10 05:57:10.100021601 +0000
+@@ -47,21 +47,70 @@
+     SERVICE_DIR="$RUN_DIR"
+ fi
+ 
+-IDENTITY_LIB="${PLATRIXA_IDENTITY_LIB:-}"
+-if [ -z "$IDENTITY_LIB" ]; then
++# F-4: the same canonical service-directory binding as `run`. The resolver is
++# never selected by configuration; an external PLATRIXA_IDENTITY_LIB is refused
++# unless an isolated fixture opts in, and then it must be service-local.
++_platrixa_finish_identity_lib_ok() {
++    _fil_path="$1"
++    [ -n "$_fil_path" ] || return 1
++    [ -L "$_fil_path" ] && return 1
++    [ -f "$_fil_path" ] && [ -r "$_fil_path" ] || return 1
++    [ "${_fil_path##*/}" = "platrixa_instance_identity.sh" ] || return 1
++    if ! _fil_dir="$(CDPATH= cd -- "$(dirname -- "$_fil_path")" && pwd -P)"; then
++        return 1
++    fi
++    if ! _fil_top="$(CDPATH= cd -- "$SERVICE_DIR" && pwd -P)"; then
++        return 1
++    fi
++    if ! _fil_parent="$(CDPATH= cd -- "$SERVICE_DIR/.." && pwd -P)"; then
++        return 1
++    fi
++    if ! _fil_grand="$(CDPATH= cd -- "$SERVICE_DIR/../.." && pwd -P)"; then
++        return 1
++    fi
++    [ "$_fil_top" != "/" ] || return 1
++    [ "$_fil_dir" = "$_fil_top" ] && return 0
++    [ "$_fil_dir" = "$_fil_top/identity" ] && return 0
++    if [ "$_fil_parent" != "/" ] && [ "$_fil_dir" = "$_fil_parent" ]; then
++        return 0
++    fi
++    if [ "$_fil_grand" != "/" ] && [ "$_fil_dir" = "$_fil_grand" ]; then
++        return 0
++    fi
++    if [ "$_fil_parent" != "/" ] && [ "$_fil_dir" = "$_fil_parent/identity" ]; then
++        return 0
++    fi
++    if [ "$_fil_grand" != "/" ] && [ "$_fil_dir" = "$_fil_grand/identity" ]; then
++        return 0
++    fi
++    return 1
++}
++
++if [ -n "${PLATRIXA_IDENTITY_LIB:-}" ]; then
++    if [ "${PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE:-0}" != "1" ]; then
++        echo "platrixa-worker: refusing PLATRIXA_IDENTITY_LIB=$PLATRIXA_IDENTITY_LIB: the identity resolver is resolved from the canonical service directory ($SERVICE_DIR), not from configuration. Unset it (only an isolated test fixture may set PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE=1)." >&2
++        exit 78
++    fi
++    if ! _platrixa_finish_identity_lib_ok "$PLATRIXA_IDENTITY_LIB"; then
++        echo "platrixa-worker: refusing PLATRIXA_IDENTITY_LIB=$PLATRIXA_IDENTITY_LIB: it is not a regular resolver file inside the canonical service directory ($SERVICE_DIR)" >&2
++        exit 78
++    fi
++    IDENTITY_LIB="$PLATRIXA_IDENTITY_LIB"
++else
++    IDENTITY_LIB=""
+     for candidate in \
+-        "$RUN_DIR/platrixa_instance_identity.sh" \
+-        "$RUN_DIR/identity/platrixa_instance_identity.sh" \
+-        "$RUN_DIR/../identity/platrixa_instance_identity.sh" \
+-        "$RUN_DIR/../../identity/platrixa_instance_identity.sh"; do
+-        if [ -r "$candidate" ]; then
++        "$SERVICE_DIR/platrixa_instance_identity.sh" \
++        "$SERVICE_DIR/identity/platrixa_instance_identity.sh" \
++        "$SERVICE_DIR/../identity/platrixa_instance_identity.sh" \
++        "$SERVICE_DIR/../../identity/platrixa_instance_identity.sh"; do
++        if _platrixa_finish_identity_lib_ok "$candidate"; then
+             IDENTITY_LIB="$candidate"
+             break
+         fi
+     done
+ fi
+-if [ -z "$IDENTITY_LIB" ] || [ ! -r "$IDENTITY_LIB" ]; then
+-    echo "platrixa-worker: identity resolver not found" >&2
++if [ -z "$IDENTITY_LIB" ]; then
++    echo "platrixa-worker: identity resolver not found inside the canonical service directory: $SERVICE_DIR" >&2
+     exit 78
+ fi
+ 
+diff -ruN -x SHA256SUMS -x CHANGES.diff reconstruction-worktree/pilot/four-instance-identity-fix/service/platrixa-worker/run plx-impl/wt/pilot/four-instance-identity-fix/service/platrixa-worker/run
+--- reconstruction-worktree/pilot/four-instance-identity-fix/service/platrixa-worker/run	2026-12-07 14:22:16.000000000 +0000
++++ plx-impl/wt/pilot/four-instance-identity-fix/service/platrixa-worker/run	2026-12-10 07:04:07.011820760 +0000
+@@ -66,21 +66,77 @@
+     SERVICE_DIR="$RUN_DIR"
+ fi
+ 
+-IDENTITY_LIB="${PLATRIXA_IDENTITY_LIB:-}"
+-if [ -z "$IDENTITY_LIB" ]; then
++# --- F-4: the identity resolver is bound to the canonical service directory --
++# The resolver is behaviour, not configuration. It is discovered only inside
++# the canonical service directory (or its documented additive parents
++# ../identity and ../../identity), and every candidate is checked as a regular,
++# non-symlink file whose canonical directory is one of those trusted locations.
++# PLATRIXA_IDENTITY_LIB is refused outright unless an isolated test fixture opts
++# in explicitly, and even with the opt-in it must resolve to a service-local
++# file: another instance's resolver can never be selected.
++_platrixa_identity_lib_ok() {
++    # $1 = candidate resolver path. 0 only for a trusted service-local file.
++    _il_path="$1"
++    [ -n "$_il_path" ] || return 1
++    [ -L "$_il_path" ] && return 1
++    [ -f "$_il_path" ] && [ -r "$_il_path" ] || return 1
++    [ "${_il_path##*/}" = "platrixa_instance_identity.sh" ] || return 1
++    if ! _il_dir="$(CDPATH= cd -- "$(dirname -- "$_il_path")" && pwd -P)"; then
++        return 1
++    fi
++    if ! _il_top="$(CDPATH= cd -- "$SERVICE_DIR" && pwd -P)"; then
++        return 1
++    fi
++    if ! _il_parent="$(CDPATH= cd -- "$SERVICE_DIR/.." && pwd -P)"; then
++        return 1
++    fi
++    if ! _il_grand="$(CDPATH= cd -- "$SERVICE_DIR/../.." && pwd -P)"; then
++        return 1
++    fi
++    # Never trust a resolver reached through a root-level parent.
++    [ "$_il_top" != "/" ] || return 1
++    [ "$_il_dir" = "$_il_top" ] && return 0
++    [ "$_il_dir" = "$_il_top/identity" ] && return 0
++    if [ "$_il_parent" != "/" ] && [ "$_il_dir" = "$_il_parent" ]; then
++        return 0
++    fi
++    if [ "$_il_grand" != "/" ] && [ "$_il_dir" = "$_il_grand" ]; then
++        return 0
++    fi
++    if [ "$_il_parent" != "/" ] && [ "$_il_dir" = "$_il_parent/identity" ]; then
++        return 0
++    fi
++    if [ "$_il_grand" != "/" ] && [ "$_il_dir" = "$_il_grand/identity" ]; then
++        return 0
++    fi
++    return 1
++}
++
++if [ -n "${PLATRIXA_IDENTITY_LIB:-}" ]; then
++    if [ "${PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE:-0}" != "1" ]; then
++        echo "platrixa-worker: refusing PLATRIXA_IDENTITY_LIB=$PLATRIXA_IDENTITY_LIB: the identity resolver is resolved from the canonical service directory ($SERVICE_DIR), not from configuration. Unset it (only an isolated test fixture may set PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE=1)." >&2
++        exit 78
++    fi
++    if ! _platrixa_identity_lib_ok "$PLATRIXA_IDENTITY_LIB"; then
++        echo "platrixa-worker: refusing PLATRIXA_IDENTITY_LIB=$PLATRIXA_IDENTITY_LIB: it is not a regular resolver file inside the canonical service directory ($SERVICE_DIR)" >&2
++        exit 78
++    fi
++    IDENTITY_LIB="$PLATRIXA_IDENTITY_LIB"
++else
++    IDENTITY_LIB=""
+     for candidate in \
+-        "$RUN_DIR/platrixa_instance_identity.sh" \
+-        "$RUN_DIR/identity/platrixa_instance_identity.sh" \
+-        "$RUN_DIR/../identity/platrixa_instance_identity.sh" \
+-        "$RUN_DIR/../../identity/platrixa_instance_identity.sh"; do
+-        if [ -r "$candidate" ]; then
++        "$SERVICE_DIR/platrixa_instance_identity.sh" \
++        "$SERVICE_DIR/identity/platrixa_instance_identity.sh" \
++        "$SERVICE_DIR/../identity/platrixa_instance_identity.sh" \
++        "$SERVICE_DIR/../../identity/platrixa_instance_identity.sh"; do
++        if _platrixa_identity_lib_ok "$candidate"; then
+             IDENTITY_LIB="$candidate"
+             break
+         fi
+     done
+ fi
+-if [ -z "$IDENTITY_LIB" ] || [ ! -r "$IDENTITY_LIB" ]; then
+-    echo "platrixa-worker: identity resolver not found" >&2
++if [ -z "$IDENTITY_LIB" ]; then
++    echo "platrixa-worker: identity resolver not found inside the canonical service directory: $SERVICE_DIR" >&2
+     exit 78
+ fi
+ 
+@@ -211,31 +267,60 @@
+     }
+ 
+     _platrixa_lock_owner_state() {
+-        # $1 = lock path. Prints: alive | stale | ambiguous.
++        # $1 = lock path. Prints: alive | stale | ambiguous | gone.
++        # `gone` means the name is absent now (a peer published and released it,
++        # or it was reclaimed, while this inspection ran). The caller retries.
++        #
++        # The record is read once through `cat` into a variable. A redirection
++        # on a compound command (`done <"$lock"`) makes a whole POSIX shell
++        # exit when the file disappears between the existence check and the
++        # open, which used to abort a legitimate contender with exit 2.
+         _os_lock="$1"
+-        if [ -L "$_os_lock" ] || [ ! -f "$_os_lock" ]; then
++        if [ -L "$_os_lock" ]; then
++            printf 'ambiguous'
++            return 0
++        fi
++        if [ ! -e "$_os_lock" ]; then
++            printf 'gone'
++            return 0
++        fi
++        if [ ! -f "$_os_lock" ] || [ ! -r "$_os_lock" ]; then
++            printf 'ambiguous'
++            return 0
++        fi
++        _os_read_rc=0
++        _os_content="$("$_PLATRIXA_CAT" "$_os_lock" 2>/dev/null)" || _os_read_rc=$?
++        if [ "$_os_read_rc" -ne 0 ]; then
++            # The read failed even though the path looked present a moment ago:
++            # the record vanished between the check and the read (a peer
++            # released it). The new state is decided on the next attempt, and a
++            # genuinely unreadable record is caught by the -r check above.
++            printf 'gone'
++            return 0
++        fi
++        if [ -z "$_os_content" ]; then
++            # The read succeeded and the record is empty: never guess.
+             printf 'ambiguous'
+             return 0
+         fi
+-        if [ ! -r "$_os_lock" ]; then
++        _os_saved_ifs="$IFS"
++        IFS='
++'
++        set -- $_os_content
++        IFS="$_os_saved_ifs"
++        if [ "$#" -ne 2 ]; then
+             printf 'ambiguous'
+             return 0
+         fi
+         _os_pid=""
+         _os_token=""
+-        _os_other=0
+-        while IFS= read -r _os_line || [ -n "$_os_line" ]; do
++        for _os_line in "$@"; do
+             case "$_os_line" in
+-                '') : ;;
+                 pid=*) _os_pid="${_os_line#pid=}" ;;
+                 start=*) _os_token="${_os_line#start=}" ;;
+-                *) _os_other=1 ;;
++                *) printf 'ambiguous'; return 0 ;;
+             esac
+-        done <"$_os_lock"
+-        if [ "$_os_other" -ne 0 ]; then
+-            printf 'ambiguous'
+-            return 0
+-        fi
++        done
+         case "$_os_pid" in ''|*[!0-9]*) printf 'ambiguous'; return 0 ;; esac
+         case "$_os_token" in ''|*[!0-9]*) printf 'ambiguous'; return 0 ;; esac
+         if [ "$_os_token" = "0" ]; then
+@@ -257,7 +342,28 @@
+         fi
+         _os_now="$(_platrixa_proc_start_token "$_os_pid" 2>/dev/null || printf '')"
+         case "$_os_now" in
+-            ''|*[!0-9]*) printf 'ambiguous'; return 0 ;;
++            ''|*[!0-9]*)
++                # The owner exited between the /proc check above and this token
++                # read (its still-present record is the only trace). That is a
++                # dead owner, not an unverifiable record: report it stale so it
++                # is reclaimed only under the reclaim guard. If /proc/<pid>
++                # still exists, the record genuinely cannot be verified and is
++                # never treated as stale.
++                if [ -d "/proc/$_os_pid" ]; then
++                    printf 'ambiguous'
++                    return 0
++                fi
++                if [ -d /proc ]; then
++                    printf 'stale'
++                    return 0
++                fi
++                if kill -0 "$_os_pid" 2>/dev/null; then
++                    printf 'alive'
++                    return 0
++                fi
++                printf 'stale'
++                return 0
++                ;;
+         esac
+         if [ "$_os_now" != "$_os_token" ]; then
+             # Same PID number, different process: PID reuse.
+@@ -269,17 +375,25 @@
+ 
+     _platrixa_lock_is_ours() {
+         # $1 = lock path. 0 only when it is a regular, non-symlink file that
+-        # names this process as the owner.
++        # names this process as the owner. The record is read with `cat` for the
++        # same reason as above: no redirection that a vanished file can turn
++        # into a fatal shell error.
+         _lo_lock="$1"
+         if [ -L "$_lo_lock" ] || [ ! -f "$_lo_lock" ]; then
+             return 1
+         fi
++        _lo_content="$("$_PLATRIXA_CAT" "$_lo_lock" 2>/dev/null || printf '')"
+         _lo_pid=""
+-        while IFS= read -r _lo_line || [ -n "$_lo_line" ]; do
++        _lo_saved_ifs="$IFS"
++        IFS='
++'
++        set -- $_lo_content
++        IFS="$_lo_saved_ifs"
++        for _lo_line in "$@"; do
+             case "$_lo_line" in
+                 pid=*) _lo_pid="${_lo_line#pid=}" ;;
+             esac
+-        done <"$_lo_lock"
++        done
+         if [ "$_lo_pid" != "$$" ]; then
+             return 1
+         fi
+@@ -287,7 +401,14 @@
+     }
+ 
+     _platrixa_lock_try() {
+-        # $1 = lock path. 0 acquired, 1 held by someone else, 2 cannot publish.
++        # $1 = lock path.
++        #   0 acquired
++        #   1 held by a live owner (or a non-file name that occupies the path)
++        #   2 fail closed: ambiguous/unreadable record, or a genuine publication
++        #     or filesystem error
++        #   3 the lock name vanished between our failed publication and the
++        #     existence re-check: a contended lock, retryable (bounded by the
++        #     caller); never a fatal registry error on its own
+         _lt_lock="$1"
+         # A lock path that exists but is not a plain file (a directory from the
+         # previous format, a symlink, a device) is never used: `ln file dir`
+@@ -328,7 +449,11 @@
+         if [ -e "$_lt_lock" ] || [ -L "$_lt_lock" ]; then
+             return 1
+         fi
+-        return 2
++        # `ln` failed and the name is not there now. Either a peer published
++        # and removed it in between (contention: retry), or the filesystem
++        # cannot publish at all (a genuine error: the bounded retries end and
++        # the caller still fails closed). The two are told apart by retrying.
++        return 3
+     }
+ 
+     _platrixa_lock_release() {
+@@ -344,26 +469,69 @@
+ 
+     _platrixa_lock_reclaim() {
+         # $1 = lock path. Reclaims only a lock proven stale, under a guard lock.
++        # Return codes:
++        #   0  reclaimed, or the lock was already gone (safe to retry publish)
++        #   1  a peer holds the reclaim guard right now (bounded retry)
++        #   2  a guard or owner record is ambiguous/unverifiable (fail closed)
+         _rc_lock="$1"
+         _rc_guard="$_rc_lock.reclaim"
+-        if ! _platrixa_lock_try "$_rc_guard"; then
+-            if [ "$(_platrixa_lock_owner_state "$_rc_guard")" = "stale" ]; then
+-                "$_PLATRIXA_RM" -f "$_rc_guard" 2>/dev/null || true
+-                if ! _platrixa_lock_try "$_rc_guard"; then
+-                    return 1
+-                fi
+-            else
+-                return 1
+-            fi
+-        fi
++        _rc_guard_ok=0
++        _rc_guard_attempt=0
++        while [ "$_rc_guard_ok" -eq 0 ]; do
++            _rc_guard_attempt=$((_rc_guard_attempt + 1))
++            _rc_guard_rc=0
++            _platrixa_lock_try "$_rc_guard" || _rc_guard_rc=$?
++            case "$_rc_guard_rc" in
++                0) _rc_guard_ok=1 ;;
++                3)
++                    # The guard name disappeared during publication: bounded retry.
++                    if [ "$_rc_guard_attempt" -ge 4 ]; then
++                        return 1
++                    fi
++                    "$_PLATRIXA_SLEEP" 0.05 2>/dev/null || true
++                    ;;
++                *)
++                    _rc_guard_state="$(_platrixa_lock_owner_state "$_rc_guard")"
++                    case "$_rc_guard_state" in
++                        gone)
++                            if [ "$_rc_guard_attempt" -ge 4 ]; then
++                                return 1
++                            fi
++                            "$_PLATRIXA_SLEEP" 0.05 2>/dev/null || true
++                            ;;
++                        stale)
++                            if [ "$_rc_guard_attempt" -ge 4 ]; then
++                                return 1
++                            fi
++                            "$_PLATRIXA_RM" -f "$_rc_guard" 2>/dev/null || true
++                            ;;
++                        alive)
++                            return 1
++                            ;;
++                        *)
++                            return 2
++                            ;;
++                    esac
++                    ;;
++            esac
++        done
+         _rc_state="$(_platrixa_lock_owner_state "$_rc_lock")"
+-        if [ "$_rc_state" = "stale" ]; then
+-            "$_PLATRIXA_RM" -f "$_rc_lock" 2>/dev/null || true
+-        fi
++        case "$_rc_state" in
++            stale)
++                "$_PLATRIXA_RM" -f "$_rc_lock" 2>/dev/null || true
++                ;;
++            gone)
++                # The lock vanished while we held the guard: the owner released
++                # it (or a peer reclaimed it). Nothing is left to reclaim.
++                _platrixa_lock_release "$_rc_guard" || true
++                return 0
++                ;;
++            *)
++                _platrixa_lock_release "$_rc_guard" || true
++                return 2
++                ;;
++        esac
+         _platrixa_lock_release "$_rc_guard" || true
+-        if [ "$_rc_state" != "stale" ]; then
+-            return 1
+-        fi
+         return 0
+     }
+ 
+@@ -377,20 +545,67 @@
+             _la_tries=1
+         fi
+         _la_n=0
++        # A lock name that vanishes between a failed `ln` and the existence
++        # re-check is a normal handoff between peers that hold the lock for a
++        # few milliseconds, not corruption. It is retried immediately with a
++        # bounded budget: a genuine publication error fails the same way every
++        # time, so the budget ends and the caller still fails closed.
++        _la_gone=0
++        _la_gone_max=20
++        # Hard iteration cap: every retry path below (vanish, reclaim, stale) is
++        # individually bounded, and this guarantees the loop terminates even if
++        # a filesystem misbehaves in a way none of them anticipated.
++        _la_loop=0
++        _la_loop_max=$((_la_tries + 200))
+         while [ "$_la_n" -lt "$_la_tries" ]; do
+-            if _platrixa_lock_try "$_la_lock"; then
++            _la_loop=$((_la_loop + 1))
++            if [ "$_la_loop" -gt "$_la_loop_max" ]; then
++                return 2
++            fi
++            _la_rc=0
++            _platrixa_lock_try "$_la_lock" || _la_rc=$?
++            if [ "$_la_rc" -eq 0 ]; then
+                 return 0
+-            else
+-                _la_rc=$?
+             fi
+             if [ "$_la_rc" -eq 2 ]; then
+                 return 2
+             fi
++            if [ "$_la_rc" -eq 3 ]; then
++                _la_gone=$((_la_gone + 1))
++                if [ "$_la_gone" -gt "$_la_gone_max" ]; then
++                    return 2
++                fi
++                "$_PLATRIXA_SLEEP" 0.01 2>/dev/null || true
++                continue
++            fi
+             _la_state="$(_platrixa_lock_owner_state "$_la_lock")"
++            if [ "$_la_state" = "gone" ]; then
++                # The name disappeared between our failed publication and this
++                # inspection: the same normal handoff as rc 3.
++                _la_gone=$((_la_gone + 1))
++                if [ "$_la_gone" -gt "$_la_gone_max" ]; then
++                    return 2
++                fi
++                "$_PLATRIXA_SLEEP" 0.01 2>/dev/null || true
++                continue
++            fi
++            # A verifiable live owner reset the vanish budget: only consecutive
++            # vanish observations are bounded.
++            _la_gone=0
+             if [ "$_la_state" = "stale" ]; then
+-                if ! _platrixa_lock_reclaim "$_la_lock"; then
++                _la_reclaim_rc=0
++                _platrixa_lock_reclaim "$_la_lock" || _la_reclaim_rc=$?
++                if [ "$_la_reclaim_rc" -eq 2 ]; then
+                     return 2
+                 fi
++                if [ "$_la_reclaim_rc" -ne 0 ]; then
++                    # A peer is reclaiming the same stale lock: bounded retry.
++                    _la_gone=$((_la_gone + 1))
++                    if [ "$_la_gone" -gt "$_la_gone_max" ]; then
++                        return 2
++                    fi
++                    "$_PLATRIXA_SLEEP" "$_la_nap" 2>/dev/null || "$_PLATRIXA_SLEEP" 1
++                fi
+                 continue
+             fi
+             if [ "$_la_state" != "alive" ]; then
+@@ -622,16 +837,28 @@
+ }
+ 
+ _credential_is_duplicate() {
+-    # $1 = our normalized digest. 0 distinct+registered, 2 duplicate, 1 ambiguous.
++    # $1 = our normalized digest.
++    #   0 distinct and registered
++    #   1 an existing registry entry is malformed, unreadable or ambiguous
++    #   2 duplicate credential
++    #   3 the registry directory cannot be created/used
++    #   4 the registry lock stayed busy for the whole bounded wait
++    #   5 the registry entry could not be written
++    #   6 the registry lock could not be acquired safely (fail closed)
+     _our="$1"
+     if ! "$_PLATRIXA_MKDIR" -p "$REGISTRY_DIR" 2>/dev/null; then
+-        return 1
++        return 3
+     fi
+     if ! "$_PLATRIXA_CHMOD" 700 "$REGISTRY_DIR" 2>/dev/null; then
+-        return 1
++        return 3
+     fi
+-    if ! _registry_lock_acquire; then
+-        return 1
++    _registry_lock_rc=0
++    _registry_lock_acquire || _registry_lock_rc=$?
++    if [ "$_registry_lock_rc" -eq 2 ]; then
++        return 6
++    fi
++    if [ "$_registry_lock_rc" -ne 0 ]; then
++        return 4
+     fi
+     _state=0
+     for _entry in "$REGISTRY_DIR"/*.hash; do
+@@ -668,14 +895,14 @@
+             if "$_PLATRIXA_CHMOD" 600 "$_tmp" 2>/dev/null; then
+                 if ! "$_PLATRIXA_MV" -f "$_tmp" "$REGISTRY_DIR/$INSTANCE.hash" 2>/dev/null; then
+                     "$_PLATRIXA_RM" -f "$_tmp" 2>/dev/null || true
+-                    _state=1
++                    _state=5
+                 fi
+             else
+                 "$_PLATRIXA_RM" -f "$_tmp" 2>/dev/null || true
+-                _state=1
++                _state=5
+             fi
+         else
+-            _state=1
++            _state=5
+         fi
+     fi
+     _registry_lock_release || true
+@@ -724,19 +951,49 @@
+     else
+         log "credential registry: best-effort registration skipped for the legacy default instance"
+     fi
+-else
+-    if _credential_is_duplicate "$CRED_HASH"; then
+-        :
+     else
+-        _duprc=$?
+-        if [ "$_duprc" -eq 2 ]; then
+-            echo "platrixa-worker[$INSTANCE]: refusing to start: this worker credential is already registered to another service instance on this device" >&2
++        # A lock that could not be acquired safely (code 6) registered nothing
++        # and stole nothing, so the whole check is retried a bounded number of
++        # times before it fails closed. This absorbs a transient contention
++        # window without ever weakening credential uniqueness: the duplicate
++        # comparison is re-run under the lock on every attempt.
++        _duprc=6
++        _reg_attempt=0
++        while [ "$_reg_attempt" -lt 5 ]; do
++            _reg_attempt=$((_reg_attempt + 1))
++            _duprc=0
++            _credential_is_duplicate "$CRED_HASH" || _duprc=$?
++            if [ "$_duprc" -ne 6 ]; then
++                break
++            fi
++            "$_PLATRIXA_SLEEP" 0.05 2>/dev/null || true
++        done
++        if [ "$_duprc" -eq 0 ]; then
++            :
++        else
++            case "$_duprc" in
++                2)
++                    echo "platrixa-worker[$INSTANCE]: refusing to start: this worker credential is already registered to another service instance on this device" >&2
++                    ;;
++                1)
++                    echo "platrixa-worker[$INSTANCE]: refusing to start: a credential registry entry is malformed, unreadable or ambiguous: $REGISTRY_DIR" >&2
++                    ;;
++                3)
++                    echo "platrixa-worker[$INSTANCE]: refusing to start: the credential registry directory cannot be created or used: $REGISTRY_DIR" >&2
++                    ;;
++                4)
++                    echo "platrixa-worker[$INSTANCE]: refusing to start: the credential registry lock stayed busy for the whole bounded wait: $REGISTRY_DIR.lock" >&2
++                    ;;
++                5)
++                    echo "platrixa-worker[$INSTANCE]: refusing to start: the credential registry entry could not be written: $REGISTRY_DIR/$INSTANCE.hash" >&2
++                    ;;
++                *)
++                    echo "platrixa-worker[$INSTANCE]: refusing to start: the credential registry lock could not be acquired safely at $REGISTRY_DIR.lock (its owner record is missing, malformed or not verifiable, so it is not treated as stale)" >&2
++                    ;;
++            esac
+             exit 78
+         fi
+-        echo "platrixa-worker[$INSTANCE]: refusing to start: credential registry unavailable or ambiguous: $REGISTRY_DIR" >&2
+-        exit 78
+     fi
+-fi
+ 
+ attempt=1
+ while [ "$attempt" -le "$READINESS_ATTEMPTS" ]; do
+diff -ruN -x SHA256SUMS -x CHANGES.diff reconstruction-worktree/pilot/four-instance-identity-fix/test_four_env_and_credential_isolation.py plx-impl/wt/pilot/four-instance-identity-fix/test_four_env_and_credential_isolation.py
+--- reconstruction-worktree/pilot/four-instance-identity-fix/test_four_env_and_credential_isolation.py	2026-12-07 14:03:21.000000000 +0000
++++ plx-impl/wt/pilot/four-instance-identity-fix/test_four_env_and_credential_isolation.py	2026-12-10 05:53:47.432754710 +0000
+@@ -160,6 +160,14 @@
+ def _new_home(root: Path, label: str) -> Path:
+     home = root / label
+     (home / ".platrixa").mkdir(parents=True, exist_ok=True)
++    # F-4: discovery is service-directory-local, so a fixture installs the
++    # resolver where a real deployment would ($SERVICE_DIR/../identity) and
++    # never selects it with PLATRIXA_IDENTITY_LIB.
++    ident = home / "services" / "identity"
++    ident.mkdir(parents=True, exist_ok=True)
++    target = ident / "platrixa_instance_identity.sh"
++    shutil.copy2(IDENTITY_LIB, target)
++    target.chmod(0o644)
+     return home
+ 
+ 
+@@ -494,7 +502,6 @@
+         "PREFIX": "/data/data/com.termux/files/usr",
+         "PLATRIXA_REPO_DIR": str(ROOT),
+         "PLATRIXA_PYTHON": PYTHON,
+-        "PLATRIXA_IDENTITY_LIB": str(IDENTITY_LIB),
+         "PLATRIXA_MODEL_HEALTH_URL": f"{model_url}/v1/models",
+         "PLATRIXA_READINESS_ATTEMPTS": "2",
+         "PLATRIXA_READINESS_INTERVAL": "0.1",
+diff -ruN -x SHA256SUMS -x CHANGES.diff reconstruction-worktree/pilot/four-instance-identity-fix/test_four_process_shared_slot.py plx-impl/wt/pilot/four-instance-identity-fix/test_four_process_shared_slot.py
+--- reconstruction-worktree/pilot/four-instance-identity-fix/test_four_process_shared_slot.py	2026-12-06 12:29:32.000000000 +0000
++++ plx-impl/wt/pilot/four-instance-identity-fix/test_four_process_shared_slot.py	2026-12-10 06:49:28.407702863 +0000
+@@ -45,6 +45,7 @@
+     time.sleep(0.05)
+ time.sleep(reg_delay)
+ lim = SlotLimiter(slots, 1)
++print("LIMITER", os.path.realpath(lim.slots_dir), lim.max_slots, flush=True)
+ token = lim.acquire(10.0, tenant=name, fair=True)
+ print("ACQUIRED", name, token, flush=True)
+ time.sleep(hold)
+@@ -111,8 +112,24 @@
+     check("max concurrency never exceeded 1", max_in_use <= 1, f"max_in_use={max_in_use}")
+     check("all four processes acquired the shared slot", len(acquired_order) == 4, str(acquired_order))
+     check("FIFO acquisition order matches arrival order", acquired_order == expected_order, f"actual={acquired_order} expected={expected_order}")
+-    check("all four reference the same slot directory", all(True for _ in specs))
+-    check("slot-max=1 for all workers", True)
++
++    # Replaced (Phase 3): the previous two checks were tautologies
++    # (`all(True for _ in specs)` and `True`). These now use what each real
++    # worker process reported about the limiter it actually built.
++    limiter_info = []
++    for out, _err in outputs:
++        for line in out.splitlines():
++            if line.startswith("LIMITER"):
++                parts = line.split()
++                limiter_info.append((parts[1], parts[2]))
++    check("every worker process reported its limiter", len(limiter_info) == 4, str(limiter_info))
++    check("all four workers used the same real slot directory",
++          len({path for path, _max in limiter_info}) == 1
++          and all(path == os.path.realpath(str(slots)) for path, _max in limiter_info),
++          str(limiter_info))
++    check("all four workers used slot-max=1",
++          len(limiter_info) == 4 and all(maximum == "1" for _path, maximum in limiter_info),
++          str(limiter_info))
+ 
+     # 2. Dead waiter does not permanently block the queue.
+     slots2 = tmp / "slots2"
+@@ -137,8 +154,13 @@
+         stderr=subprocess.PIPE,
+         text=True,
+     )
+-    # Wait for acquisition.
+-    line = p3.stdout.readline().strip()
++    # Wait for acquisition (the worker first reports its limiter, then ACQUIRED).
++    line = ""
++    deadline_line = time.monotonic() + 20.0
++    while time.monotonic() < deadline_line:
++        line = (p3.stdout.readline() or "").strip()
++        if line.startswith("ACQUIRED") or not line:
++            break
+     check("stopped-worker test acquired the slot", line.startswith("ACQUIRED"), line)
+     p3.kill()
+     p3.wait(timeout=10)
+diff -ruN -x SHA256SUMS -x CHANGES.diff reconstruction-worktree/pilot/four-instance-identity-fix/test_four_remediation_regression.py plx-impl/wt/pilot/four-instance-identity-fix/test_four_remediation_regression.py
+--- reconstruction-worktree/pilot/four-instance-identity-fix/test_four_remediation_regression.py	2026-12-07 14:23:59.000000000 +0000
++++ plx-impl/wt/pilot/four-instance-identity-fix/test_four_remediation_regression.py	2026-12-10 06:22:02.781391793 +0000
+@@ -116,9 +116,25 @@
+     return "" if name == "default" else f"-{name}"
+ 
+ 
++def _install_identity_lib(home: Path) -> Path:
++    """Install the resolver in the documented additive parent location.
++
++    Discovery looks only under the canonical service directory, so a fixture
++    must place the resolver somewhere a real deployment would also place it
++    ($SERVICE_DIR/../identity). No resolver override is used by these tests.
++    """
++    ident = home / "services" / "identity"
++    ident.mkdir(parents=True, exist_ok=True)
++    target = ident / "platrixa_instance_identity.sh"
++    shutil.copy2(IDENTITY_LIB, target)
++    target.chmod(0o644)
++    return target
++
++
+ def _new_home(root: Path, label: str) -> Path:
+     home = root / label
+     (home / ".platrixa").mkdir(parents=True, exist_ok=True)
++    _install_identity_lib(home)
+     return home
+ 
+ 
+@@ -730,6 +746,187 @@
+ 
+ 
+ # ---------------------------------------------------------------------------
++# F-1: a lock that vanishes during acquisition is retried, not fatal
++# ---------------------------------------------------------------------------
++ADMISSION_INSTANCES = ("alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi")
++
++
++def _race_bin(root: Path, real_ln: str) -> Path:
++    """A PATH `ln` that emulates a peer removing the name during publication.
++
++    `FAKE_LN_MODE=once` : the first call fails like EEXIST and leaves nothing
++                          behind (the exact F-1 window), later calls are real.
++    `FAKE_LN_MODE=always`: every call fails and leaves nothing behind (a
++                          genuine, persistent publication error).
++    """
++    bin_dir = root / "race-bin"
++    bin_dir.mkdir(parents=True, exist_ok=True)
++    stub = bin_dir / "ln"
++    stub.write_text(
++        "#!/bin/sh\n"
++        'mode="${FAKE_LN_MODE:?}"\n'
++        'state="${FAKE_LN_STATE:?}"\n'
++        'n=$(cat "$state" 2>/dev/null || echo 0)\n'
++        "n=$((n + 1))\n"
++        'echo "$n" >"$state"\n'
++        'if [ "$mode" = "always" ]; then\n'
++        '    : > "$3" 2>/dev/null; rm -f "$3" 2>/dev/null; exit 1\n'
++        "fi\n"
++        'if [ "$n" = "1" ]; then\n'
++        '    : > "$3" 2>/dev/null; rm -f "$3" 2>/dev/null; exit 1\n'
++        "fi\n"
++        f'exec {real_ln} "$@"\n',
++        encoding="utf-8",
++    )
++    stub.chmod(0o755)
++    return bin_dir
++
++
++def _lock_leftovers(home: Path) -> list[str]:
++    return [str(p) for p in (home / ".platrixa").rglob("*.lock*")] + \
++           [str(p) for p in (home / ".platrixa").rglob("*.tmp*")]
++
++
++def check_f1_lock_retry(root: Path, model_url: str) -> None:
++    print("\n== F-1: lock vanished during acquisition is retried ==")
++    real_ln = shutil.which("ln") or "/bin/ln"
++    race_bin = _race_bin(root, real_ln)
++
++    # 1. A peer publishes the instance lock and removes it between our failed
++    #    `ln` and the existence re-check. The contender must retry and start.
++    home = _new_home(root, "f1-vanishing")
++    svc, _env, _key = _make_instance(home, "alice", model_url, key="plx_f1_vanishing_lock")
++    state = home / "ln.state"
++    r = _invoke(home, svc, {"PATH": f"{race_bin}:{BASE_ENV['PATH']}",
++                            "FAKE_LN_MODE": "once", "FAKE_LN_STATE": str(state)})
++    attempts = 0
++    if state.is_file():
++        try:
++            attempts = int(state.read_text(encoding="utf-8").strip() or 0)
++        except ValueError:
++            attempts = 0
++    check("F-1 vanishing lock: the contender still starts (exit 0)", r.returncode == 0, _text(r))
++    check("F-1 vanishing lock: the contender retried publication (>= 2 attempts)",
++          attempts >= 2, f"attempts={attempts}")
++    check("F-1 vanishing lock: identity resolved normally",
++          "--worker-id android-worker-alice" in _text(r), _text(r))
++    check("F-1 vanishing lock: registration completed",
++          (_registry(home) / "alice.hash").is_file(),
++          str([p.name for p in _registry_files(home)]))
++    check("F-1 vanishing lock: no lock or temp leftovers", not _lock_leftovers(home),
++          str(_lock_leftovers(home)))
++
++    # 2. The retry budget is bounded: a genuine, persistent publication error
++    #    still fails closed, quickly, and never becomes an endless loop.
++    home = _new_home(root, "f1-persistent-failure")
++    svc, _env, _key = _make_instance(home, "alice", model_url, key="plx_f1_persistent")
++    state = home / "ln.state"
++    started = time.monotonic()
++    r = _invoke(home, svc, {"PATH": f"{race_bin}:{BASE_ENV['PATH']}",
++                            "FAKE_LN_MODE": "always", "FAKE_LN_STATE": str(state)})
++    elapsed = time.monotonic() - started
++    attempts = 0
++    if state.is_file():
++        try:
++            attempts = int(state.read_text(encoding="utf-8").strip() or 0)
++        except ValueError:
++            attempts = 0
++    check("F-1 persistent publication error: fails closed (78)", r.returncode == 78, _text(r))
++    check("F-1 persistent publication error: retries are bounded (<= 150 attempts)",
++          attempts <= 150, f"attempts={attempts}")
++    check("F-1 persistent publication error: returns quickly (< 20s)", elapsed < 20, f"{elapsed:.1f}s")
++    check("F-1 persistent publication error: no worker command was produced",
++          "--worker-id" not in _text(r), _text(r))
++    check("F-1 persistent publication error: no registry entry written",
++          _registry_files(home) == [], str([p.name for p in _registry_files(home)]))
++
++    # 3. An ambiguous lock that is still present is rejected, never retried
++    #    into a false success.
++    home = _new_home(root, "f1-ambiguous-present")
++    svc, _env, _key = _make_instance(home, "alice", model_url, key="plx_f1_ambiguous")
++    lock = _locks(home) / "worker-alice.lock"
++    lock.parent.mkdir(parents=True, exist_ok=True)
++    lock.write_text("pid=not-a-number\nstart=1\n", encoding="utf-8")
++    r = _invoke(home, svc)
++    check("F-1 ambiguous lock still present: fails closed (78)", r.returncode == 78, _text(r))
++    check("F-1 ambiguous lock still present: the record was not deleted",
++          lock.exists() and "pid=not-a-number" in lock.read_text(encoding="utf-8"))
++
++    # 4. A live owner is never stolen while the vanished-lock retry is active.
++    home = _new_home(root, "f1-live-owner")
++    svc, _env, _key = _make_instance(home, "alice", model_url, key="plx_f1_live_owner")
++    with _Sleeper() as sleeper:
++        lock = _locks(home) / "worker-alice.lock"
++        _write_lock(lock, sleeper.pid, _proc_token(sleeper.pid))
++        before = lock.read_bytes()
++        r = _invoke(home, svc)
++        check("F-1 live owner: duplicate start refused without stealing (exit 0)",
++              r.returncode == 0, _text(r))
++        check("F-1 live owner: lock and record unchanged",
++              lock.exists() and lock.read_bytes() == before)
++        check("F-1 live owner: no worker command was produced",
++              "--worker-id" not in _text(r), _text(r))
++
++
++# ---------------------------------------------------------------------------
++# F-1: synchronized eight-worker admission (distinct and same credentials)
++# ---------------------------------------------------------------------------
++def _admission_trial(home: Path, model_url: str, keys: dict[str, str]) -> dict[str, tuple[str, int]]:
++    svcs = {}
++    for name in ADMISSION_INSTANCES:
++        svc, _e, _k = _make_instance(home, name, model_url, key=keys[name])
++        svcs[name] = svc
++    gate = home / "gate"
++    procs = {name: _spawn_barrier(home, svc, gate) for name, svc in svcs.items()}
++    time.sleep(0.4)
++    gate.write_text("go", encoding="utf-8")
++    outs = {}
++    for name, proc in procs.items():
++        out, err = proc.communicate(timeout=120)
++        outs[name] = ((out or "") + (err or ""), proc.returncode)
++    return outs
++
++
++def check_f1_admission(root: Path, model_url: str, trials: int = 10) -> None:
++    print("\n== F-1: synchronized eight-worker admission ==")
++
++    distinct_ok = 0
++    for trial in range(trials):
++        home = _new_home(root, f"adm-distinct-{trial}")
++        keys = {n: f"plx_adm_distinct_{n}_{trial}_value" for n in ADMISSION_INSTANCES}
++        outs = _admission_trial(home, model_url, keys)
++        rcs = {n: rc for n, (_t, rc) in outs.items()}
++        entries = sorted(p.name for p in _registry_files(home))
++        expected = sorted(f"{n}.hash" for n in ADMISSION_INSTANCES)
++        ok = all(rc == 0 for rc in rcs.values()) and entries == expected and not _lock_leftovers(home)
++        distinct_ok += 1 if ok else 0
++        rejected = {n: t.strip().splitlines()[-1] for n, (t, rc) in outs.items() if rc != 0}
++        print(f"  distinct trial {trial}: rcs={list(rcs.values())} entries={len(entries)} ok={ok}")
++        check(f"F-1 admission distinct trial {trial}: all eight registered",
++              ok, f"rcs={rcs} entries={entries} rejected={rejected} leftovers={_lock_leftovers(home)}")
++
++    same_ok = 0
++    for trial in range(trials):
++        home = _new_home(root, f"adm-same-{trial}")
++        shared = f"plx_adm_same_{trial}_value"
++        keys = {n: shared for n in ADMISSION_INSTANCES}
++        outs = _admission_trial(home, model_url, keys)
++        rcs = {n: rc for n, (_t, rc) in outs.items()}
++        accepted = [n for n, (_t, rc) in outs.items() if rc == 0]
++        duplicates = [n for n, (t, rc) in outs.items() if rc == 78 and "already registered" in t]
++        entries = sorted(p.name for p in _registry_files(home))
++        ok = len(accepted) == 1 and len(duplicates) == 7 and len(entries) == 1 and not _lock_leftovers(home)
++        same_ok += 1 if ok else 0
++        unexpected = {n: t.strip().splitlines()[-1] for n, (t, rc) in outs.items()
++                      if rc != 0 and "already registered" not in t}
++        print(f"  same trial {trial}: rcs={list(rcs.values())} accepted={accepted} entries={entries} ok={ok}")
++        check(f"F-1 admission same-credential trial {trial}: exactly one registered",
++              ok, f"rcs={rcs} accepted={accepted} entries={entries} unexpected={unexpected}")
++
++    print(f"  admission summary: distinct {distinct_ok}/{trials}, same-credential {same_ok}/{trials}")
++
++
++# ---------------------------------------------------------------------------
+ # H-1: service identity bound to the real service directory
+ # ---------------------------------------------------------------------------
+ def _install_service(home: Path, name: str, model_url: str, key: str) -> Path:
+@@ -898,7 +1095,6 @@
+         "PREFIX": "/data/data/com.termux/files/usr",
+         "PLATRIXA_REPO_DIR": str(ROOT),
+         "PLATRIXA_PYTHON": PYTHON,
+-        "PLATRIXA_IDENTITY_LIB": str(IDENTITY_LIB),
+         "PLATRIXA_MODEL_HEALTH_URL": f"{model_url}/v1/models",
+         "PLATRIXA_READINESS_ATTEMPTS": "2",
+         "PLATRIXA_READINESS_INTERVAL": "0.1",
+@@ -911,6 +1107,8 @@
+         check_c1(root, model_url)
+         check_c2(root, model_url)
+         check_c3(root, model_url)
++        check_f1_lock_retry(root, model_url)
++        check_f1_admission(root, model_url)
+         check_h1(root, model_url)
+     finally:
+         server.shutdown()
+diff -ruN -x SHA256SUMS -x CHANGES.diff reconstruction-worktree/pilot/four-instance-identity-fix/test_four_service_identity.py plx-impl/wt/pilot/four-instance-identity-fix/test_four_service_identity.py
+--- reconstruction-worktree/pilot/four-instance-identity-fix/test_four_service_identity.py	2026-12-07 14:03:27.000000000 +0000
++++ plx-impl/wt/pilot/four-instance-identity-fix/test_four_service_identity.py	2026-12-10 06:50:37.209768395 +0000
+@@ -10,6 +10,7 @@
+ 
+ import http.server
+ import os
++import shutil
+ import socket
+ import subprocess
+ import sys
+@@ -27,6 +28,10 @@
+ CHECKS: list[tuple[str, bool, str]] = []
+ 
+ 
++def _text(result: subprocess.CompletedProcess) -> str:
++    return (result.stdout or "") + (result.stderr or "")
++
++
+ def check(name: str, ok: bool, detail: str = "") -> bool:
+     CHECKS.append((name, bool(ok), detail))
+     print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail and not ok else ""))
+@@ -77,6 +82,176 @@
+     return fake_bin
+ 
+ 
++def _f4_fixture(root: Path, name: str) -> tuple[Path, Path, Path]:
++    """A self-contained instance home: service dir, instance.id, env and key."""
++    home = root / f"{name}-home"
++    (home / ".platrixa").mkdir(parents=True, exist_ok=True)
++    services = home / "services"
++    shared = services / "identity"
++    shared.mkdir(parents=True, exist_ok=True)
++    shutil.copy2(IDENTITY_LIB, shared / "platrixa_instance_identity.sh")
++    svc = services / f"platrixa-worker-{name}"
++    (svc / "identity").mkdir(parents=True, exist_ok=True)
++    shutil.copy2(IDENTITY_LIB, svc / "identity" / "platrixa_instance_identity.sh")
++    (svc / "instance.id").write_text(name + "\n", encoding="utf-8")
++    env_path = home / ".platrixa" / f"worker-{name}.env"
++    env_path.write_text(
++        "\n".join(
++            [
++                "PLATRIXA_API_BASE_URL=https://api.example.invalid",
++                f"PLATRIXA_WORKER_ID=android-worker-{name}",
++                "PLATRIXA_WORKER_MODEL_URL=http://127.0.0.1:1/v1",
++                "PLATRIXA_WORKER_MODEL_ID=default",
++                "PLATRIXA_SLOT_MAX=1",
++                "",
++            ]
++        ),
++        encoding="utf-8",
++    )
++    env_path.chmod(0o600)
++    key_path = home / ".platrixa" / f"worker-{name}.key"
++    key_path.write_text(f"plx_f4_{name}_synthetic", encoding="utf-8")
++    key_path.chmod(0o600)
++    return home, svc, key_path
++
++
++def check_identity_binding(root: Path, base_env: dict) -> None:
++    """F-4: PLATRIXA_IDENTITY_LIB cannot redirect identity resolution."""
++    print("\n== F-4: identity resolver bound to the canonical service directory ==")
++
++    def _invoke(script: Path, instance_home: Path, svc: Path,
++                extra: dict | None = None, args: list[str] | None = None) -> subprocess.CompletedProcess:
++        env = dict(base_env)
++        env["HOME"] = str(instance_home)
++        env["PLATRIXA_SERVICE_DIR"] = str(svc)
++        env["PLATRIXA_WORKER_PRINT_COMMAND"] = "1"
++        env["FAKE_CURL_STATE"] = str(instance_home / ".platrixa" / "curl.state")
++        if extra:
++            env.update(extra)
++        return subprocess.run(["sh", str(script), *(args or [])], env=env,
++                              capture_output=True, text=True, timeout=60)
++
++    alice_home, alice, _alice_key = _f4_fixture(root, "alice")
++    bob_home, bob, _bob_key = _f4_fixture(root, "bob")
++    bob_lib = bob_home / "services" / "identity" / "platrixa_instance_identity.sh"
++    alice_lib = alice / "identity" / "platrixa_instance_identity.sh"
++
++    # 1. Legitimate service-local resolver: no override at all.
++    r = _invoke(RUN, alice_home, alice)
++    check("F-4 service-local resolver: run succeeds", r.returncode == 0, _text(r))
++    check("F-4 service-local resolver: identity is alice",
++          "--worker-id android-worker-alice" in _text(r), _text(r))
++
++    # 2. An explicitly opted-in service-local resolver path is accepted, and
++    #    only alice registers.
++    r = _invoke(RUN, alice_home, alice,
++                {"PLATRIXA_IDENTITY_LIB": str(alice_lib),
++                 "PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE": "1"})
++    check("F-4 service-local override with fixture opt-in: accepted",
++          r.returncode == 0 and "--worker-id android-worker-alice" in _text(r), _text(r))
++    reg = alice_home / ".platrixa" / "credential-registry"
++    check("F-4 service-local override: only alice is registered",
++          sorted(p.name for p in reg.iterdir()) == ["alice.hash"] if reg.is_dir() else False,
++          str(sorted(p.name for p in reg.iterdir())) if reg.is_dir() else "missing")
++
++    # 3. Alice cannot select Bob's resolver: absolute external path, no opt-in.
++    r = _invoke(RUN, alice_home, alice, {"PLATRIXA_IDENTITY_LIB": str(bob_lib)})
++    check("F-4 absolute external resolver without opt-in: refused (78)",
++          r.returncode == 78, _text(r))
++    check("F-4 absolute external resolver without opt-in: diagnostic names the variable",
++          "refusing PLATRIXA_IDENTITY_LIB" in _text(r), _text(r))
++    check("F-4 absolute external resolver without opt-in: no worker command",
++          "--worker-id" not in _text(r), _text(r))
++
++    # 4. Even with the fixture opt-in, an external resolver is refused.
++    r = _invoke(RUN, alice_home, alice,
++                {"PLATRIXA_IDENTITY_LIB": str(bob_lib),
++                 "PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE": "1"})
++    check("F-4 absolute external resolver with opt-in: still refused (78)",
++          r.returncode == 78, _text(r))
++    check("F-4 absolute external resolver with opt-in: diagnostic says service-local",
++          "inside the canonical service directory" in _text(r), _text(r))
++    check("F-4 absolute external resolver: Bob's identity was never resolved",
++          "android-worker-bob" not in _text(r), _text(r))
++
++    # 5. Alice cannot select Bob's resolver: relative external path.
++    relative = os.path.relpath(str(bob_lib), os.getcwd())
++    r = _invoke(RUN, alice_home, alice,
++                {"PLATRIXA_IDENTITY_LIB": relative,
++                 "PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE": "1"})
++    check("F-4 relative external resolver with opt-in: refused (78)",
++          r.returncode == 78, _text(r))
++
++    # 6. A symlinked resolver is never followed.
++    eve_home = root / "eve-home"
++    eve_services = eve_home / "services"
++    (eve_services / "identity").mkdir(parents=True, exist_ok=True)
++    os.symlink(bob_lib, eve_services / "identity" / "platrixa_instance_identity.sh")
++    eve = eve_services / "platrixa-worker-eve"
++    eve.mkdir(parents=True, exist_ok=True)
++    (eve / "instance.id").write_text("eve\n", encoding="utf-8")
++    (eve_home / ".platrixa").mkdir(parents=True, exist_ok=True)
++    (eve_home / ".platrixa" / "worker-eve.env").write_text(
++        "PLATRIXA_API_BASE_URL=https://api.example.invalid\n"
++        "PLATRIXA_WORKER_ID=android-worker-eve\n"
++        "PLATRIXA_WORKER_MODEL_URL=http://127.0.0.1:1/v1\n"
++        "PLATRIXA_WORKER_MODEL_ID=default\n", encoding="utf-8")
++    (eve_home / ".platrixa" / "worker-eve.env").chmod(0o600)
++    (eve_home / ".platrixa" / "worker-eve.key").write_text("plx_f4_eve_synthetic", encoding="utf-8")
++    (eve_home / ".platrixa" / "worker-eve.key").chmod(0o600)
++    r = _invoke(RUN, eve_home, eve)
++    check("F-4 symlinked resolver: refused (78)", r.returncode == 78, _text(r))
++    check("F-4 symlinked resolver: diagnostic says the resolver was not found",
++          "identity resolver not found" in _text(r), _text(r))
++    check("F-4 symlinked resolver: Bob's identity was never resolved",
++          "android-worker-bob" not in _text(r), _text(r))
++
++    # 7. An equivalent canonical spelling of a service-local resolver works.
++    canonical = str(alice_lib).replace("/identity/", "/identity/./../identity/", 1)
++    r = _invoke(RUN, alice_home, alice,
++                {"PLATRIXA_IDENTITY_LIB": canonical,
++                 "PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE": "1"})
++    check("F-4 canonical-equivalent service-local resolver: accepted",
++          r.returncode == 0 and "--worker-id android-worker-alice" in _text(r), _text(r))
++
++    # 8. Conflicting identity sources still fail closed.
++    (alice / "instance.id").write_text("bob\n", encoding="utf-8")
++    r = _invoke(RUN, alice_home, alice)
++    check("F-4 conflicting identity sources: refused (78)", r.returncode == 78, _text(r))
++    check("F-4 conflicting identity sources: no worker command",
++          "--worker-id" not in _text(r), _text(r))
++    (alice / "instance.id").write_text("alice\n", encoding="utf-8")
++
++    # 9. `finish` cannot be redirected to another instance's log.
++    logs = bob_home / ".platrixa" / "logs"
++    logs.mkdir(parents=True, exist_ok=True)
++    bob_log = logs / "worker-bob.log"
++    bob_log.write_text("b" * 4096, encoding="utf-8")
++    r = _invoke(FINISH, alice_home, alice,
++                {"PLATRIXA_IDENTITY_LIB": str(bob_home / "services" / "identity" / "platrixa_instance_identity.sh"),
++                 "PLATRIXA_LOG_DIR": str(logs),
++                 "PLATRIXA_LOG_MAX_BYTES": "1024",
++                 "PLATRIXA_CONFIG_BACKOFF_S": "0"},
++                args=["78"])
++    check("F-4 finish with a foreign resolver: refused (78)", r.returncode == 78, _text(r))
++    check("F-4 finish with a foreign resolver: Bob's log was not rotated",
++          not (logs / "worker-bob.log.1").exists())
++    check("F-4 finish with a foreign resolver: Bob's log is unchanged",
++          bob_log.read_text(encoding="utf-8") == "b" * 4096)
++
++    # 10. A resolver override cannot move credential, log, lock or status
++    #     ownership for either instance.
++    alice_reg = alice_home / ".platrixa" / "credential-registry"
++    check("F-4 override attempts wrote no Bob registry entry in Alice's home",
++          not (alice_reg / "bob.hash").exists())
++    check("F-4 override attempts created no Bob log in Alice's home",
++          not (alice_home / ".platrixa" / "logs" / "worker-bob.log").exists())
++    check("F-4 override attempts created no Bob status file in Alice's home",
++          not (alice_home / ".platrixa" / "status" / "worker-bob.json").exists())
++    check("F-4 override attempts created no Bob lock in Alice's home",
++          not (alice_home / ".platrixa" / "locks" / "worker-bob.lock").exists())
++
++
+ def main() -> int:
+     home = Path(tempfile.mkdtemp(prefix="platrixa-4id-"))
+     port = _free_port()
+@@ -85,6 +260,12 @@
+     model_url = f"http://127.0.0.1:{port}"
+ 
+     fake_bin = _make_fake_bin(home)
++    # F-4: the resolver is discovered from the service directory tree only, so
++    # the fixture installs it at the documented additive parent location and
++    # never selects it with PLATRIXA_IDENTITY_LIB.
++    ident_dir = home / "services" / "identity"
++    ident_dir.mkdir(parents=True, exist_ok=True)
++    shutil.copy2(IDENTITY_LIB, ident_dir / "platrixa_instance_identity.sh")
+     (home / ".platrixa" / "logs").mkdir(parents=True, exist_ok=True)
+     (home / ".platrixa" / "status").mkdir(parents=True, exist_ok=True)
+     (home / ".platrixa" / "locks").mkdir(parents=True, exist_ok=True)
+@@ -128,7 +309,6 @@
+         "PREFIX": "/data/data/com.termux/files/usr",
+         "PLATRIXA_REPO_DIR": str(ROOT),
+         "PLATRIXA_PYTHON": PYTHON,
+-        "PLATRIXA_IDENTITY_LIB": str(IDENTITY_LIB),
+         "PLATRIXA_MODEL_HEALTH_URL": f"{model_url}/v1/models",
+         "PLATRIXA_READINESS_ATTEMPTS": "3",
+         "PLATRIXA_READINESS_INTERVAL": "0.1",
+@@ -189,7 +369,31 @@
+     check("four log files are distinct", len({str(p) for p in log_files}) == 4)
+     check("four status files are distinct", len({str(p) for p in status_files}) == 4)
+     check("four lock files are distinct", len({str(p) for p in lock_files}) == 4)
+-    check("all four share one slot directory", len({str(home / '.platrixa' / 'slots')}) == 1)
++
++    # Runtime-derived checks (replacing the previous literal "all four share one
++    # slot directory" check, which could never fail).
++    def _opt(out: str, flag: str) -> str:
++        for line in out.splitlines():
++            if flag in line:
++                return line.split(flag, 1)[1].split()[0]
++        return ""
++
++    runtime_ids = {n: _opt(outputs[n], "--worker-id ") for n in instances}
++    runtime_keys = {n: _opt(outputs[n], "--api-key-file ") for n in instances}
++    runtime_slots = {n: _opt(outputs[n], "--slot-dir ") for n in instances}
++    check("runtime worker IDs are four distinct values",
++          "" not in runtime_ids.values() and len(set(runtime_ids.values())) == 4, str(runtime_ids))
++    check("runtime worker ID matches each instance",
++          all(runtime_ids[n] == f"android-worker-{n}" for n in instances), str(runtime_ids))
++    check("runtime credential paths are four distinct values",
++          "" not in runtime_keys.values() and len(set(runtime_keys.values())) == 4, str(runtime_keys))
++    check("runtime credential paths are the four configured key files",
++          {n: Path(runtime_keys[n]) for n in instances} ==
++          {n: home / ".platrixa" / f"worker-{n}.key" for n in instances}, str(runtime_keys))
++    resolved_slots = {os.path.realpath(p) for p in runtime_slots.values() if p}
++    check("the four scripts resolve exactly one shared slot directory",
++          resolved_slots == {os.path.realpath(str(home / ".platrixa" / "slots"))},
++          str(sorted(resolved_slots)))
+     check("no credential value appears in any run output", all(key_values[n] not in outputs[n] for n in instances))
+ 
+     # Finish uses the same identity and rotates the correct per-instance log.
+@@ -295,24 +499,18 @@
+     text = (result.stdout or "") + (result.stderr or "")
+     check("identity file escaping service directory fails closed", result.returncode == 78 and "escapes service directory" in text, text)
+ 
+-    # Negative: duplicate worker IDs are detectable in configuration.
+-    duplicate_ids = ["android-worker-alice", "android-worker-alice", "android-worker-carol", "android-worker-dave"]
+-    check("duplicate worker IDs are detected", len(set(duplicate_ids)) != 4)
+-
+-    # Negative: duplicate credential paths are detectable in configuration.
+-    duplicate_paths = [
+-        str(home / ".platrixa" / "worker-alice.key"),
+-        str(home / ".platrixa" / "worker-alice.key"),
+-        str(home / ".platrixa" / "worker-carol.key"),
+-        str(home / ".platrixa" / "worker-dave.key"),
+-    ]
+-    check("duplicate credential paths are detected", len(set(duplicate_paths)) != 4)
+-
+-    # Positive counterparts.
+-    distinct_ids = [f"android-worker-{name}" for name in instances]
+-    check("valid four-instance worker IDs are distinct", len(set(distinct_ids)) == 4)
+-    distinct_paths = [str(home / ".platrixa" / f"worker-{name}.key") for name in instances]
+-    check("valid four-instance credential paths are distinct", len(set(distinct_paths)) == 4)
++    # Replaced (Phase 3): the four checks that compared test-authored literals
++    # ("duplicate worker IDs are detected", "duplicate credential paths are
++    # detected", and their positive counterparts) could never fail. The runtime
++    # distinctness assertions above now derive from the four real command lines.
++    #
++    # Documented limitation: `run` does not enforce PLATRIXA_WORKER_ID
++    # uniqueness; worker-ID uniqueness is a hosted-API/onboarding control, not a
++    # service-script control. No assertion about it is claimed here.
++    print("  [NOTE] duplicate worker-ID rejection is not a run-script control; "
++          "runtime distinctness is asserted from the real command lines")
++
++    check_identity_binding(home, base_env)
+ 
+     server.shutdown()
+     print()
