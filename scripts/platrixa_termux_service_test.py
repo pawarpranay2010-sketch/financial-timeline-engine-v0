@@ -2,11 +2,16 @@
 """Platrixa S2 — Termux service definition checks (no device required).
 
 Validates the runit/boot assets in ``device/termux/`` by executing the POSIX
-shell scripts against a fake HOME, fake repo, fake python and a fake ``curl``.
-Nothing here touches Android, Termux, Railway, a model server, or a credential.
+shell scripts against a disposable fixture: fake HOME, fake repo, fake
+``curl`` and a copied service directory. Nothing here touches Android, Termux,
+Railway, a model server, or a real credential.
 
 Covered:
-  * POSIX syntax of every shipped script;
+  * POSIX syntax of every shipped script (run, finish, identity resolver, boot,
+    installer);
+  * the instance identity comes from the PHYSICAL service directory name;
+  * a conflicting ``instance.id`` or ``PLATRIXA_WORKER_INSTANCE`` fails closed;
+  * ``PLATRIXA_SERVICE_DIR`` / ``PLATRIXA_IDENTITY_LIB`` overrides are refused;
   * the env template has the required keys (and no secret literals);
   * missing env file / missing key file / insecure key permissions refuse;
   * a missing required variable refuses;
@@ -31,8 +36,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TERMUX_DIR = REPO_ROOT / "device" / "termux"
-RUN_SCRIPT = TERMUX_DIR / "service" / "platrixa-worker" / "run"
-FINISH_SCRIPT = TERMUX_DIR / "service" / "platrixa-worker" / "finish"
+SERVICE_SRC = TERMUX_DIR / "service" / "platrixa-worker"
+RUN_SCRIPT = SERVICE_SRC / "run"
+FINISH_SCRIPT = SERVICE_SRC / "finish"
+IDENTITY_SCRIPT = SERVICE_SRC / "platrixa_instance_identity.sh"
 BOOT_SCRIPT = TERMUX_DIR / "boot" / "platrixa-worker-boot.sh"
 INSTALL_SCRIPT = TERMUX_DIR / "install-termux-service.sh"
 ENV_EXAMPLE = TERMUX_DIR / "worker.env.example"
@@ -60,26 +67,50 @@ def write(path: Path, text: str, mode: int = 0o755) -> Path:
     return path
 
 
-class Sandbox:
-    """A fake device filesystem: HOME, repo, python, and curl."""
+def proc_start_token(pid: int) -> str:
+    """Field 22 of /proc/<pid>/stat: the process start time."""
+    data = Path(f"/proc/{pid}/stat").read_bytes()
+    rest = data[data.rindex(b")") + 2 :].split()
+    return rest[19].decode("ascii")
 
-    def __init__(self) -> None:
+
+def write_lock(path: Path, pid: int, start: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token = proc_start_token(pid) if start is None else str(start)
+    path.write_text(f"pid={pid}\nstart={token}\n", encoding="utf-8")
+
+
+class Sandbox:
+    """A fake device filesystem: HOME, repo, PREFIX and a service tree."""
+
+    def __init__(self, service_name: str = "platrixa-worker", instance: str | None = None):
         self.root = Path(tempfile.mkdtemp(prefix="platrixa_s2_"))
         self.home = self.root / "home"
         self.repo = self.root / "repo"
         self.bin = self.root / "bin"
-        self.env_file = self.home / ".platrixa" / "worker.env"
-        self.key_file = self.home / ".platrixa" / "worker.key"
+        self.prefix = self.root / "com.termux" / "files" / "usr"
+        self.service_name = service_name
+        self.instance = instance
+        if instance in (None, "default"):
+            self.suffix = ""
+        else:
+            self.suffix = f"-{instance}"
+        self.service_dir = self.prefix / "var" / "service" / service_name
+        self.run_script = self.service_dir / "run"
+        self.finish_script = self.service_dir / "finish"
+        self.env_file = self.home / ".platrixa" / f"worker{self.suffix}.env"
+        self.key_file = self.home / ".platrixa" / f"worker{self.suffix}.key"
         self.log_dir = self.home / ".platrixa" / "logs"
+        self.lock_path = self.home / ".platrixa" / "locks" / f"worker{self.suffix}.lock"
         self.curl_state = self.root / "curl.state"
-        self.lock_dir = self.home / ".platrixa" / "worker.lock.d"
 
+        for name in ("run", "finish", "platrixa_instance_identity.sh"):
+            write(self.service_dir / name, (SERVICE_SRC / name).read_text(encoding="utf-8"), 0o755)
         write(
             self.repo / "scripts" / "platrixa_outbound_inference_worker.py",
             "# stub worker for the service test\n",
             0o644,
         )
-        write(self.bin / "python", "#!/bin/sh\nexit 0\n")
         # Fake curl: fails FAKE_CURL_FAILS times, then reports a model list.
         write(
             self.bin / "curl",
@@ -98,7 +129,7 @@ class Sandbox:
     def write_env(self, **overrides: str) -> None:
         values = {
             "PLATRIXA_API_BASE_URL": "https://api.example.test",
-            "PLATRIXA_WORKER_ID": "android-test-worker",
+            "PLATRIXA_WORKER_ID": f"android-test-worker{self.suffix}",
             "PLATRIXA_WORKER_MODEL_URL": "http://127.0.0.1:11434",
             "PLATRIXA_WORKER_MODEL_ID": "default",
         }
@@ -107,17 +138,22 @@ class Sandbox:
         self.env_file.parent.mkdir(parents=True, exist_ok=True)
         write(self.env_file, body, 0o600)
 
+    def write_instance_id(self, value: str) -> Path:
+        return write(self.service_dir / "instance.id", value + "\n", 0o644)
+
     def env(self, **overrides: str) -> dict:
         env = dict(os.environ)
-        # Keep system tools (sh, stat, mkdir, sleep) reachable; ours come first.
+        env.pop("PLATRIXA_WORKER_INSTANCE", None)
+        env.pop("PLATRIXA_SERVICE_DIR", None)
+        env.pop("PLATRIXA_IDENTITY_LIB", None)
         env["PATH"] = f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}"
         env.update(
             {
                 "HOME": str(self.home),
+                "PREFIX": str(self.prefix),
                 "PLATRIXA_REPO_DIR": str(self.repo),
-                "PLATRIXA_PYTHON": str(self.bin / "python"),
+                "PLATRIXA_PYTHON": sys.executable,
                 "PLATRIXA_LOG_DIR": str(self.log_dir),
-                "PLATRIXA_LOCK_FILE": str(self.home / ".platrixa" / "worker.lock"),
                 "PLATRIXA_WORKER_ENV_FILE": str(self.env_file),
                 "PLATRIXA_WORKER_KEY_FILE": str(self.key_file),
                 "PLATRIXA_MODEL_HEALTH_URL": "http://127.0.0.1:11434/v1/models",
@@ -132,11 +168,20 @@ class Sandbox:
 
     def run(self, **overrides: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["sh", str(RUN_SCRIPT)],
+            ["sh", str(self.run_script)],
             env=self.env(**overrides),
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
+        )
+
+    def finish(self, code: str = "0", **overrides: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["sh", str(self.finish_script), code],
+            env=self.env(**overrides),
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
 
     def cleanup(self) -> None:
@@ -153,10 +198,8 @@ def output_of(result: subprocess.CompletedProcess) -> str:
 
 
 def test_shell_syntax() -> None:
-    for script in (RUN_SCRIPT, FINISH_SCRIPT, BOOT_SCRIPT, INSTALL_SCRIPT):
-        result = subprocess.run(
-            ["sh", "-n", str(script)], capture_output=True, text=True, timeout=20
-        )
+    for script in (RUN_SCRIPT, FINISH_SCRIPT, IDENTITY_SCRIPT, BOOT_SCRIPT, INSTALL_SCRIPT):
+        result = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True, timeout=20)
         check(
             f"{script.name} is valid POSIX shell",
             result.returncode == 0,
@@ -171,6 +214,7 @@ def test_env_template() -> None:
         "PLATRIXA_WORKER_ID",
         "PLATRIXA_WORKER_MODEL_URL",
         "PLATRIXA_WORKER_MODEL_ID",
+        "PLATRIXA_SLOT_MAX=1",
     )
     check(
         "env template declares every required setting",
@@ -190,7 +234,137 @@ def test_env_template() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Refusals (exit 78 = EX_CONFIG)
+# 2. Physical service-directory identity
+# ---------------------------------------------------------------------------
+
+
+def test_default_service_directory_resolves() -> None:
+    box = Sandbox()
+    try:
+        result = box.run(PLATRIXA_WORKER_PRINT_COMMAND="1")
+        text = output_of(result)
+        check(
+            "the legacy platrixa-worker directory resolves to the default instance",
+            result.returncode == 0 and f"worker{box.suffix}.key" in text,
+            f"rc={result.returncode} out={text[:300]}",
+        )
+    finally:
+        box.cleanup()
+
+
+def test_named_service_directory_resolves() -> None:
+    box = Sandbox(service_name="platrixa-worker-alice", instance="alice")
+    try:
+        result = box.run(PLATRIXA_WORKER_PRINT_COMMAND="1")
+        text = output_of(result)
+        check(
+            "a named directory resolves from the directory name alone (no env var)",
+            result.returncode == 0
+            and "worker-alice.key" in text
+            and "worker-alice.json" in text
+            and "android-test-worker-alice" in text,
+            f"rc={result.returncode} out={text[:400]}",
+        )
+        check(
+            "the key value never appears in the output",
+            KEY_VALUE not in text,
+            "the key value leaked",
+        )
+    finally:
+        box.cleanup()
+
+
+def test_instance_file_must_agree() -> None:
+    box = Sandbox(service_name="platrixa-worker-alice", instance="alice")
+    try:
+        box.write_instance_id("alice")
+        agreeing = box.run(PLATRIXA_WORKER_PRINT_COMMAND="1")
+        check(
+            "an agreeing instance.id is accepted",
+            agreeing.returncode == 0,
+            f"rc={agreeing.returncode} out={output_of(agreeing)[:300]}",
+        )
+        box.write_instance_id("bob")
+        conflicting = box.run(PLATRIXA_WORKER_PRINT_COMMAND="1")
+        check(
+            "a conflicting instance.id fails closed (78)",
+            conflicting.returncode == 78 and "conflicting identity sources" in output_of(conflicting),
+            f"rc={conflicting.returncode} out={output_of(conflicting)[:300]}",
+        )
+    finally:
+        box.cleanup()
+
+
+def test_environment_identity_must_agree() -> None:
+    box = Sandbox(service_name="platrixa-worker-alice", instance="alice")
+    try:
+        agreeing = box.run(PLATRIXA_WORKER_INSTANCE="alice", PLATRIXA_WORKER_PRINT_COMMAND="1")
+        check(
+            "an agreeing PLATRIXA_WORKER_INSTANCE is accepted",
+            agreeing.returncode == 0,
+            f"rc={agreeing.returncode} out={output_of(agreeing)[:300]}",
+        )
+        conflicting = box.run(PLATRIXA_WORKER_INSTANCE="bob", PLATRIXA_WORKER_PRINT_COMMAND="1")
+        check(
+            "a conflicting PLATRIXA_WORKER_INSTANCE fails closed (78)",
+            conflicting.returncode == 78
+            and "conflicting identity sources" in output_of(conflicting),
+            f"rc={conflicting.returncode} out={output_of(conflicting)[:300]}",
+        )
+    finally:
+        box.cleanup()
+
+
+def test_unknown_service_directory_refused() -> None:
+    box = Sandbox(service_name="platrixa-service", instance=None)
+    try:
+        result = box.run(PLATRIXA_WORKER_PRINT_COMMAND="1")
+        check(
+            "a directory that is not platrixa-worker[-name] fails closed (78)",
+            result.returncode == 78 and "identity" in output_of(result).lower(),
+            f"rc={result.returncode} out={output_of(result)[:300]}",
+        )
+    finally:
+        box.cleanup()
+
+
+def test_identity_overrides_refused() -> None:
+    box = Sandbox()
+    try:
+        service_override = box.run(
+            PLATRIXA_SERVICE_DIR=str(box.service_dir), PLATRIXA_WORKER_PRINT_COMMAND="1"
+        )
+        check(
+            "PLATRIXA_SERVICE_DIR is refused without the fixture opt-in (78)",
+            service_override.returncode == 78
+            and "PLATRIXA_SERVICE_DIR" in output_of(service_override),
+            f"rc={service_override.returncode} out={output_of(service_override)[:300]}",
+        )
+        lib_override = box.run(
+            PLATRIXA_IDENTITY_LIB=str(box.service_dir / "platrixa_instance_identity.sh"),
+            PLATRIXA_WORKER_PRINT_COMMAND="1",
+        )
+        check(
+            "PLATRIXA_IDENTITY_LIB is refused without the fixture opt-in (78)",
+            lib_override.returncode == 78 and "PLATRIXA_IDENTITY_LIB" in output_of(lib_override),
+            f"rc={lib_override.returncode} out={output_of(lib_override)[:300]}",
+        )
+        foreign_lib = box.run(
+            PLATRIXA_IDENTITY_LIB=str(box.root / "elsewhere" / "platrixa_instance_identity.sh"),
+            PLATRIXA_ALLOW_IDENTITY_LIB_OVERRIDE="1",
+            PLATRIXA_WORKER_PRINT_COMMAND="1",
+        )
+        check(
+            "an opted-in resolver outside the service directory is refused (78)",
+            foreign_lib.returncode == 78,
+            f"rc={foreign_lib.returncode} out={output_of(foreign_lib)[:300]}",
+        )
+    finally:
+        box.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# 3. Refusals (exit 78 = EX_CONFIG)
 # ---------------------------------------------------------------------------
 
 
@@ -255,8 +429,22 @@ def test_missing_required_variable_refused() -> None:
         box.cleanup()
 
 
+def test_env_file_cannot_change_identity() -> None:
+    box = Sandbox(service_name="platrixa-worker-alice", instance="alice")
+    try:
+        box.write_env(INSTANCE="bob")
+        result = box.run(PLATRIXA_WORKER_PRINT_COMMAND="1")
+        check(
+            "an env file that changes INSTANCE fails closed (78)",
+            result.returncode == 78 and "protected variable" in output_of(result),
+            f"rc={result.returncode} out={output_of(result)[:300]}",
+        )
+    finally:
+        box.cleanup()
+
+
 # ---------------------------------------------------------------------------
-# 3. Readiness behaviour
+# 4. Readiness behaviour
 # ---------------------------------------------------------------------------
 
 
@@ -301,7 +489,7 @@ def test_model_recovery_allows_start_dry_run() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Exact worker argv, no secrets
+# 5. Exact worker argv, no secrets
 # ---------------------------------------------------------------------------
 
 
@@ -339,16 +527,14 @@ def test_worker_command_contract() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Duplicate protection
+# 6. Duplicate protection (atomic lock)
 # ---------------------------------------------------------------------------
 
 
 def test_live_duplicate_refused() -> None:
     box = Sandbox()
     try:
-        # A live PID (this test process) owns the lock: a duplicate must refuse.
-        box.lock_dir.mkdir(parents=True, exist_ok=True)
-        (box.lock_dir / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        write_lock(box.lock_path, os.getpid())
         result = box.run(PLATRIXA_WORKER_DRY_RUN="1")
         text = output_of(result)
         check(
@@ -363,8 +549,7 @@ def test_live_duplicate_refused() -> None:
 def test_stale_lock_is_reclaimed() -> None:
     box = Sandbox()
     try:
-        box.lock_dir.mkdir(parents=True, exist_ok=True)
-        (box.lock_dir / "pid").write_text("999999999\n", encoding="utf-8")
+        write_lock(box.lock_path, 999999, start=12345)
         result = box.run(PLATRIXA_WORKER_DRY_RUN="1")
         text = output_of(result)
         check(
@@ -376,8 +561,28 @@ def test_stale_lock_is_reclaimed() -> None:
         box.cleanup()
 
 
+def test_malformed_lock_fails_closed() -> None:
+    box = Sandbox()
+    try:
+        box.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        box.lock_path.write_text("", encoding="utf-8")
+        result = box.run(PLATRIXA_WORKER_DRY_RUN="1")
+        check(
+            "an empty owner record fails closed instead of being treated as stale",
+            result.returncode == 78 and "lock" in output_of(result),
+            f"rc={result.returncode} out={output_of(result)[:300]}",
+        )
+        check(
+            "the malformed lock is not deleted",
+            box.lock_path.exists(),
+            "the lock file was removed",
+        )
+    finally:
+        box.cleanup()
+
+
 # ---------------------------------------------------------------------------
-# 6. finish: backoff + rotation
+# 7. finish: backoff + rotation
 # ---------------------------------------------------------------------------
 
 
@@ -386,18 +591,12 @@ def test_finish_backoff_and_rotation() -> None:
     try:
         log_file = box.log_dir / "worker.log"
         log_file.write_text("x" * 4096, encoding="utf-8")
-        env = box.env(
+        overrides = dict(
             PLATRIXA_LOG_MAX_BYTES="1024",
             PLATRIXA_CONFIG_BACKOFF_S="0",
             PLATRIXA_RESTART_BACKOFF_S="0",
         )
-        result = subprocess.run(
-            ["sh", str(FINISH_SCRIPT), "78"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+        result = box.finish("78", **overrides)
         check(
             "finish exits 0 (runit keeps supervising)",
             result.returncode == 0,
@@ -408,17 +607,14 @@ def test_finish_backoff_and_rotation() -> None:
             (box.log_dir / "worker.log.1").exists(),
             "worker.log.1 was not created",
         )
-        # A clean exit restarts immediately (the sleep paths are 0 in this env).
-        clean = subprocess.run(
-            ["sh", str(FINISH_SCRIPT), "0"], env=env, capture_output=True, text=True, timeout=20
-        )
+        clean = box.finish("0", **overrides)
         check("finish treats a clean exit as immediate", clean.returncode == 0, clean.stderr[:200])
     finally:
         box.cleanup()
 
 
 # ---------------------------------------------------------------------------
-# 7. installer refuses a non-Termux environment
+# 8. installer refuses a non-Termux environment
 # ---------------------------------------------------------------------------
 
 
@@ -444,25 +640,41 @@ def main() -> int:
     sections = (
         ("A. Scripts and env template", (test_shell_syntax, test_env_template)),
         (
-            "B. Configuration refusals",
+            "B. Physical service-directory identity",
+            (
+                test_default_service_directory_resolves,
+                test_named_service_directory_resolves,
+                test_instance_file_must_agree,
+                test_environment_identity_must_agree,
+                test_unknown_service_directory_refused,
+                test_identity_overrides_refused,
+            ),
+        ),
+        (
+            "C. Configuration refusals",
             (
                 test_missing_env_file_refused,
                 test_missing_key_file_refused,
                 test_insecure_key_permissions_refused,
                 test_missing_required_variable_refused,
+                test_env_file_cannot_change_identity,
             ),
         ),
         (
-            "C. Model readiness wait",
+            "D. Model readiness wait",
             (test_model_never_ready_exits_tempfail, test_model_recovery_allows_start_dry_run),
         ),
-        ("D. Worker command contract", (test_worker_command_contract,)),
+        ("E. Worker command contract", (test_worker_command_contract,)),
         (
-            "E. Duplicate protection",
-            (test_live_duplicate_refused, test_stale_lock_is_reclaimed),
+            "F. Duplicate protection",
+            (
+                test_live_duplicate_refused,
+                test_stale_lock_is_reclaimed,
+                test_malformed_lock_fails_closed,
+            ),
         ),
-        ("F. Supervisor finish", (test_finish_backoff_and_rotation,)),
-        ("G. Installer", (test_installer_requires_termux,)),
+        ("G. Supervisor finish", (test_finish_backoff_and_rotation,)),
+        ("H. Installer", (test_installer_requires_termux,)),
     )
     for title, tests in sections:
         print(f"\n{title}")
