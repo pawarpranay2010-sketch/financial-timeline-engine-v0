@@ -15,6 +15,7 @@ logic can be unit-tested without a running server or database.
 
 from __future__ import annotations
 
+import uuid
 from typing import Optional, Tuple
 
 from backend.auth.api_keys import validate_visitor_assertion
@@ -74,6 +75,16 @@ def verify_visitor_request(
     )
     if reason != "VALID" or not verified:
         return reason or "INVALID_ASSERTION", None
+    # The identity becomes a bound parameter against
+    # ``platrixa_async_jobs.visitor_id``, a PostgreSQL UUID column. A
+    # well-formed-but-non-UUID value (the shared regex also accepts 256-bit hex)
+    # would reach the store as an invalid UUID literal and fail closed as a 503
+    # "store unavailable" — reporting an outage that is not happening, on a
+    # read that should simply be refused. Decide it here, as an identity verdict.
+    try:
+        uuid.UUID(str(verified))
+    except (AttributeError, TypeError, ValueError):
+        return "MALFORMED_VISITOR_ID", None
     return "VALID", verified
 
 

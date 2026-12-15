@@ -70,8 +70,10 @@ from api.routes.developer import (
     _sanitize_request_id,
 )
 from backend.auth import async_jobs
+from backend.auth import job_history
 from backend.auth import gate as metered_gate
 from backend.auth import idempotency as idempotency_store
+from backend.auth import queue_capacity
 
 # Phase 5I: the ONE authoritative admission path (audit C1). Reservation
 # is owned by the admission boundary, never by a per-route call.
@@ -1225,9 +1227,19 @@ async def create_document_job(request: Request) -> JSONResponse:
     # (audit: request-history finding M3).
     try:
         record = async_jobs.create_job(tenant, stored_payload, request_id=rid or None)
+    except queue_capacity.QueueCapacityExceeded as exc:
+        # Pending queue full — the admission transaction rolled back, so no job
+        # row and no reservation exist. Release the idempotency claim so the
+        # client may retry the same key once capacity frees up.
+        if idem_key:
+            idempotency_store.release(idem_key, tenant)
+        # No job row was created, so the reserved job unit is refunded.
+        admission_boundary.refund_units(provided, adm)
+        return _async_not_ready(exc.code, rid, "pending queue capacity exhausted; retry later")
     except async_jobs.AsyncStoreUnavailableError:
         if idem_key:
             idempotency_store.release(idem_key, tenant)
+        admission_boundary.refund_units(provided, adm)
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable; request not admitted")
 
     ensure_worker_started()
@@ -1290,6 +1302,91 @@ def _creation_fingerprint(body: Dict[str, Any]) -> Dict[str, Any]:
         "raw_input": body.get("raw_input"),
         "source_name": str(body.get("source_name") or "document.pdf"),
     }
+
+
+@router.get(
+    "/v1/jobs",
+    dependencies=[Depends(_metered_api_key_guard_async)],
+    responses={
+        200: {"description": "One page of this tenant's jobs, newest first."},
+        400: {
+            "description": (
+                "INPUT_INVALID (limit outside 1-100), INVALID_CURSOR or "
+                "INVALID_STATUS_FILTER — nothing is read."
+            )
+        },
+        401: {"description": "Missing/unknown/inactive API key."},
+        503: {"description": "ASYNC_NOT_CONFIGURED / ASYNC_UNAVAILABLE — fail closed."},
+    },
+    summary="List this tenant's jobs (cursor paginated)",
+    description=(
+        "Answers 'what work has this tenant submitted?' without the developer "
+        "having to remember every job id. Strictly tenant-scoped from the "
+        "authenticated data-plane key: a caller cannot supply a tenant id, and "
+        "another tenant's job is never selected (so its existence is not "
+        "revealed). Newest first in the stable order created_at DESC, job_id "
+        "DESC, using keyset pagination — no OFFSET, so a page cannot skip or "
+        "duplicate rows while new jobs are submitted. Payloads are never "
+        "returned: fetch a result envelope from GET /v1/results/{result_id}. "
+        "Reading the list consumes no quota."
+    ),
+)
+def list_jobs_v1(
+    request: Request,
+    limit: int = job_history.DEFAULT_PAGE_SIZE,
+    cursor: Optional[str] = None,
+    status: Optional[str] = None,
+) -> JSONResponse:
+    """GET /v1/jobs — one page of the authenticated tenant's job history.
+
+    ``cursor`` is the opaque ``next_cursor`` of the previous page. Cursors do
+    not expire; a malformed one is a 400 rather than a silent reset to page 1
+    (which would make a paginating client loop forever). ``status`` filters on
+    the stored job states only.
+    """
+    rid = _sanitize_request_id(request.headers.get("x-request-id", ""))
+    if not async_jobs.async_configured():
+        return _async_not_ready(
+            "ASYNC_NOT_CONFIGURED", rid, "async jobs are not configured on this deployment"
+        )
+    tenant = _resolve_idempotency_tenant(request)
+    if tenant is None:
+        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
+    if limit < 1 or limit > job_history.MAX_PAGE_SIZE:
+        return _error_response(
+            400,
+            "INPUT_INVALID",
+            f"limit must be between 1 and {job_history.MAX_PAGE_SIZE}",
+            request_id=rid,
+        )
+    try:
+        entries, has_more = job_history.list_jobs(
+            tenant,
+            limit=limit,
+            cursor=cursor,
+            status=status,
+            visitor_id=async_jobs.current_visitor_scope(),
+        )
+    except job_history.CursorError as exc:
+        return _error_response(400, "INVALID_CURSOR", str(exc), request_id=rid)
+    except job_history.StatusFilterError as exc:
+        return _error_response(400, exc.code, exc.message, request_id=rid)
+    except async_jobs.AsyncStoreUnavailableError:
+        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "api_version": API_VERSION,
+            "tenant_id": tenant,
+            "jobs": entries,
+            "count": len(entries),
+            "limit": limit,
+            "order": "created_at DESC, job_id DESC",
+            "has_more": has_more,
+            "next_cursor": job_history.next_cursor_for(entries) if has_more else None,
+        },
+    )
 
 
 @router.get(
@@ -1373,6 +1470,31 @@ def job_status_v1(job_id: str, request: Request) -> JSONResponse:
         "created_at": record.created_at.isoformat() if record.created_at else "",
         "updated_at": record.updated_at.isoformat() if record.updated_at else "",
     }
+
+    # ---- batch visibility (additive; single-transaction jobs are unchanged) --
+    if str(getattr(record, "batch_mode", "single") or "single") != "single":
+        from backend.auth import batch_jobs
+
+        try:
+            rows = batch_jobs.rows_for_job(tenant, record.job_id)
+        except async_jobs.AsyncStoreUnavailableError:
+            return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
+        body["batch"] = {
+            "mode": str(getattr(record, "batch_mode", "independent")),
+            "total_transactions": len(rows),
+            "transaction_count": int(getattr(record, "transaction_count", len(rows)) or len(rows)),
+            "counts": {
+                "verified": len([r for r in rows if r.status == batch_jobs.TX_VERIFIED]),
+                "review_required": len([r for r in rows if r.status == batch_jobs.TX_REVIEW_REQUIRED]),
+                "unsupported": len([r for r in rows if r.status == batch_jobs.TX_UNSUPPORTED]),
+                "failed": len([r for r in rows if r.status in (batch_jobs.TX_FAILED, batch_jobs.TX_INVALID_INPUT)]),
+                "blocked": len([r for r in rows if r.status == batch_jobs.TX_BLOCKED]),
+                "deferred": len([r for r in rows if r.status == batch_jobs.TX_DEFERRED]),
+                "pending": len([r for r in rows if r.status == batch_jobs.TX_PENDING]),
+            },
+            "transactions_url": f"/v1/results/{record.result_id}/transactions",
+        }
+
     return JSONResponse(status_code=200, content=body)
 
 

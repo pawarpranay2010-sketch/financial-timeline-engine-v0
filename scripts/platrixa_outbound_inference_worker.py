@@ -55,7 +55,11 @@ CONFIGURATION (all values overridable by flag or environment)
 =============================================================
     PLATRIXA_API_BASE_URL       hosted API origin. MUST be https, or plain http
                                 ONLY for a loopback host. Default: none.
-    PLATRIXA_API_KEY            tenant API key (never logged, never printed)
+    PLATRIXA_API_KEY            the WORKER credential, '<tenant_id>:<secret>'
+                                (issued by the owner plane; a customer tenant
+                                key is NOT accepted by worker routes). Never
+                                logged, never printed, never sent anywhere but
+                                the API.
     PLATRIXA_WORKER_ID          bounded lease-owner label (^[A-Za-z0-9._-]{1,128}$)
     PLATRIXA_LOCAL_BRIDGE_URL   default http://127.0.0.1:8081 (loopback only)
     PLATRIXA_LOCAL_BRIDGE_KEY   optional device bridge key (separate credential)
@@ -142,6 +146,19 @@ RESULT_SUFFIX = "/result"
 # PLATRIXA_WORKER_RELIABILITY_REPAIR_REPORT.md §9.
 FAILURE_SUFFIX = "/failure"
 
+# Multi-transaction batch modes (server vocabulary, mirrored here).
+MODE_SINGLE = "single"
+MODE_INDEPENDENT = "independent"
+MODE_ORDERED = "ordered"
+
+#: A batch transaction id, exactly as the server validates it.
+TRANSACTION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+#: Bound on the approved-prior-state context a prompt may carry. The state is
+#: server-generated kernel output, but the prompt is still bounded so one
+#: accounting sequence cannot grow the model input without limit.
+MAX_PRIOR_STATE_CHARS = 1200
+
 STATUS_NO_WORK = "NO_WORK"
 STATUS_CLAIMED = "CLAIMED"
 CODE_LEASE_LOST = "LEASE_LOST"
@@ -151,6 +168,35 @@ CODE_JOB_NOT_FOUND = "JOB_NOT_FOUND"
 STATUS_RETRY_WAIT = "RETRY_WAIT"
 STATUS_FAILED = "FAILED"
 FAILURE_OUTCOMES = (STATUS_RETRY_WAIT, STATUS_FAILED)
+
+# ---------------------------------------------------------------------------
+# Worker-local lifecycle states (S3 observability).
+#
+# These describe THIS process, not the server's job states. Liveness (is the
+# process running?) is kept separate from readiness (can it serve right now?):
+# a worker waiting on the model is alive and healthy but NOT ready.
+# ---------------------------------------------------------------------------
+STATE_STARTING = "STARTING"
+STATE_WAITING_FOR_MODEL = "WAITING_FOR_MODEL"
+STATE_READY = "READY"
+STATE_PROCESSING = "PROCESSING"
+STATE_REPORTING = "REPORTING"
+STATE_BACKING_OFF = "BACKING_OFF"
+STATE_STOPPED = "STOPPED"
+STATE_FAILED = "FAILED"
+
+WORKER_STATES = (
+    STATE_STARTING,
+    STATE_WAITING_FOR_MODEL,
+    STATE_READY,
+    STATE_PROCESSING,
+    STATE_REPORTING,
+    STATE_BACKING_OFF,
+    STATE_STOPPED,
+    STATE_FAILED,
+)
+
+STATUS_FILE_ENV = "PLATRIXA_WORKER_STATUS_FILE"
 
 # Reportable failure codes. Every one of these already exists in the server's
 # ``PERMANENT_ERROR_CODES`` / ``RETRYABLE_ERROR_CODES`` vocabulary, so the
@@ -217,6 +263,9 @@ UNKNOWN_PROVIDER_ALIASES = ("unknown", "provenance_unknown", "unset")
 
 DEFAULT_MODEL_ID = "default"
 DEFAULT_MODEL_TIMEOUT_S = 120.0
+# Readiness probes are cheap local GETs; they must not inherit a long inference
+# timeout, or an unresponsive server would stall the poll loop.
+DEFAULT_READINESS_TIMEOUT_S = 10.0
 MODEL_DIALECT_CHAT = "chat"
 MODEL_DIALECT_COMPLETION = "completion"
 MODEL_DIALECTS = (MODEL_DIALECT_CHAT, MODEL_DIALECT_COMPLETION)
@@ -330,6 +379,15 @@ class MalformedResponseError(WorkerError):
 
 class TransportError(WorkerError):
     """A network-level failure (timeout, connection refused, DNS, TLS)."""
+
+
+class SlotUnavailableError(WorkerError):
+    """The device-wide inference slot stayed busy for the whole wait budget.
+
+    Distinct from a bridge failure on purpose: nothing was generated, so the
+    job must be RELEASED back to the queue (attempt budget refunded) rather
+    than reported as a failed generation. A busy phone is not a bad job.
+    """
 
 
 class BridgeUnavailableError(WorkerError):
@@ -582,6 +640,35 @@ def build_model_prompt(text: str) -> str:
     )
 
 
+def build_contextual_input(
+    text: str, prior_state: Optional[Dict[str, Any]] = None
+) -> str:
+    """The Input section for one transaction, optionally after approved state.
+
+    In ordered mode the next transaction is shown the PREVIOUS transaction's
+    kernel-approved accounting and its state hash. The framing never changes
+    (``build_model_prompt`` is untouched, so its byte-exact contract and the
+    test that enforces it stay valid); only the Input TEXT grows, and it is
+    bounded. This is context for the model's proposal — never authority: the
+    server re-validates every candidate from scratch.
+    """
+    if not prior_state:
+        return text
+    try:
+        summary = json.dumps(
+            prior_state, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+        )
+    except Exception:
+        return text
+    if len(summary) > MAX_PRIOR_STATE_CHARS:
+        summary = summary[:MAX_PRIOR_STATE_CHARS]
+    return (
+        "Approved prior accounting state (deterministic kernel output; context "
+        "only, do not restate or re-derive it):\n"
+        f"{summary}\n\nCurrent transaction:\n{text}"
+    )
+
+
 def is_alpaca_prompt(prompt: str) -> bool:
     """Guard used before generation to prevent prompt substitution."""
     return (
@@ -646,6 +733,17 @@ def _generation(value: Any) -> int:
 # ---------------------------------------------------------------------------
 # Response helpers
 # ---------------------------------------------------------------------------
+
+
+def _iso(timestamp: Optional[float]) -> Optional[str]:
+    """ISO-8601 UTC for a wall-clock timestamp, or None when unknown."""
+    if not timestamp:
+        return None
+    return (
+        datetime.datetime.fromtimestamp(float(timestamp), tz=datetime.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 
 def error_code_of(response: Any) -> str:
@@ -730,6 +828,11 @@ class WorkerConfig:
     rate_limit_max_retries: int = 2
     rate_limit_max_wait_s: float = 60.0
     rate_limit_fallback_s: float = DEFAULT_RATE_LIMIT_FALLBACK_S
+    # Optional local status file (S3). When set, a secret-free JSON snapshot is
+    # atomically rewritten on every state change. No network listener is ever
+    # opened: this is the "equivalent local status mechanism" the worker's
+    # no-inbound-surface rule allows.
+    status_file: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -950,6 +1053,15 @@ class LeaseHeartbeat(threading.Thread):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class BatchTransactionSpec:
+    """One transaction of a claimed batch, as the SERVER described it."""
+
+    transaction_id: str
+    index: int
+    input: str
+
+
 @dataclass
 class ClaimedJob:
     """One claimed inference job, with its live lease state."""
@@ -958,10 +1070,21 @@ class ClaimedJob:
     request_id: Optional[str]
     raw_input: str
     state: LeaseState
+    # Batch shape. Defaults keep every pre-batch construction site (and the
+    # existing test fixtures) a single-transaction job.
+    mode: str = MODE_SINGLE
+    transactions: Tuple[BatchTransactionSpec, ...] = ()
+    batch_budget_seconds: float = 0.0
+    transaction_result_url: Optional[str] = None
+    prior_state: Optional[Dict[str, Any]] = None
 
     @property
     def lease(self) -> LeaseState:
         return self.state
+
+    @property
+    def is_batch(self) -> bool:
+        return self.mode in (MODE_INDEPENDENT, MODE_ORDERED)
 
 
 @dataclass
@@ -971,6 +1094,23 @@ class ClaimResult:
     no_work: bool
     retry_after_seconds: float = 5.0
     job: Optional[ClaimedJob] = None
+
+
+@dataclass(frozen=True)
+class ModelReadiness:
+    """The result of ONE local model-readiness probe (S1).
+
+    ``configured`` is False in device-bridge mode, where the worker does not
+    own the model call and therefore cannot (and must not pretend to) probe it.
+    ``ready`` is the only thing the claim gate acts on; ``reason`` is a bounded,
+    secret-free diagnostic for the operator and for the health snapshot (S3).
+    """
+
+    configured: bool
+    ready: bool
+    reason: str
+    model_ids: Tuple[str, ...] = ()
+    checked_at: float = 0.0
 
 
 class SubmitOutcome(dict):
@@ -1021,8 +1161,10 @@ RUN_REPORT_KEYS: Tuple[str, ...] = (
     "lease_lost",       # fenced out / lapsed before committing
     "bridge_failures",  # bridge unreachable or response refused (never submitted)
     "unknown",          # submission response unusable or transport-ambiguous
+    "readiness_waits",  # polls skipped because the local model was not ready
     "failures_reported",       # failures the server acknowledged (RETRY_WAIT/FAILED)
     "failure_report_failures", # failure reports the server/store did not accept
+    "slot_waits",             # claims released because the device slot was busy
 )
 
 
@@ -1044,10 +1186,16 @@ def format_run_report(report: Dict[str, int]) -> str:
     lease_lost = int(report.get("lease_lost", 0))
     bridge = int(report.get("bridge_failures", 0))
     unknown = int(report.get("unknown", 0))
+    readiness_waits = int(report.get("readiness_waits", 0))
     reported = int(report.get("failures_reported", 0))
     report_failed = int(report.get("failure_report_failures", 0))
 
-    if claims == 0:
+    if claims == 0 and readiness_waits > 0:
+        outcome = (
+            f"model not ready — {readiness_waits} readiness wait(s); "
+            "no job was claimed"
+        )
+    elif claims == 0:
         outcome = "no claim was attempted (poll budget 0, or a stop was already requested)"
     elif claimed == 0 and failures == claims:
         outcome = (
@@ -1069,6 +1217,7 @@ def format_run_report(report: Dict[str, int]) -> str:
         f"claims={claims} claim-failures={failures} no-work={no_work} claimed={claimed} "
         f"accepted={accepted} replayed={replayed} rejected={rejected} "
         f"lease-lost={lease_lost} bridge-failures={bridge} unknown={unknown} "
+        f"readiness-waits={readiness_waits} "
         f"failures-reported={reported} failure-report-failures={report_failed} "
         f"— outcome: {outcome}"
     )
@@ -1155,6 +1304,12 @@ def fatal_claim_message(exc: Any) -> str:
 class OutboundInferenceWorker:
     """Claims inference jobs outbound, bridges them locally, and submits them."""
 
+    #: Device-wide limiter (scripts/platrixa_slot_limiter.SlotLimiter) or None.
+    #: Injected by ``main`` when ``--slot-dir`` is configured, so an embedder
+    #: or a test that constructs the worker directly keeps today's behaviour.
+    _slot_limiter: Optional[Any] = None
+    _slot_wait_s: float = 5.0
+
     def __init__(
         self,
         config: WorkerConfig,
@@ -1170,7 +1325,26 @@ class OutboundInferenceWorker:
         self._bridge_base_url = normalize_bridge_url(config.bridge_url)
         self._api_key = (config.api_key or "").strip()
         if not self._api_key:
-            raise WorkerConfigError(f"no API key configured ({API_KEY_ENV} / --api-key)")
+            raise WorkerConfigError(f"no worker credential configured ({API_KEY_ENV} / --api-key)")
+        # Worker routes accept ONLY a dedicated worker credential, whose canonical
+        # shape is "<tenant_id>:<secret>" (see
+        # backend/auth/worker_credentials.py). The transport header is the same
+        # as before, so the value is validated here, at startup, instead of
+        # letting an almost-credential loop against 401 forever. A value with no
+        # separator is left alone (legacy/dev harnesses), but a value that looks
+        # like a credential must parse strictly.
+        if ":" in self._api_key:
+            tenant_part, _sep, secret_part = self._api_key.partition(":")
+            if (
+                ":" in secret_part
+                or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", tenant_part)
+                or not re.match(r"^[\x21-\x7E]{16,256}$", secret_part)
+            ):
+                raise WorkerConfigError(
+                    "worker credential must be '<tenant_id>:<secret>' with exactly one ':', "
+                    "a bounded tenant id [A-Za-z0-9][A-Za-z0-9._-]{0,63} and a 16+ character "
+                    "printable secret (no whitespace, no colon)"
+                )
         self._worker_id = (config.worker_id or "").strip()
         if not BOUNDED_IDENTIFIER_RE.match(self._worker_id):
             raise WorkerConfigError(
@@ -1238,6 +1412,19 @@ class OutboundInferenceWorker:
         # Claim-stage diagnostics: distinguishes an idle queue from a run that
         # never got a claim answer at all (see ``format_run_report``).
         self._last_run_report: Dict[str, int] = {key: 0 for key in RUN_REPORT_KEYS}
+        # S1/S3: the most recent readiness probe (None until the first probe).
+        self._last_readiness: Optional[ModelReadiness] = None
+        # S3: observable lifecycle. Wall-clock timestamps are for humans and for
+        # the status file; lease timing still uses the injected monotonic clock.
+        self._state: str = STATE_STARTING
+        self._state_since: float = time.time()
+        self._started_at: float = time.time()
+        self._liveness_at: float = self._started_at
+        self._last_claim_at: Optional[float] = None
+        self._last_claim_job_id: Optional[str] = None
+        self._last_completed_job_id: Optional[str] = None
+        self._last_completed_at: Optional[float] = None
+        self._last_failure_category: Optional[str] = None
 
     # -- introspection ----------------------------------------------------
 
@@ -1268,6 +1455,99 @@ class OutboundInferenceWorker:
         claims failed, and what happened to the jobs it did claim.
         """
         return dict(self._last_run_report)
+
+    @property
+    def last_readiness(self) -> Optional[ModelReadiness]:
+        """The most recent local-model readiness probe, or None before the first."""
+        return self._last_readiness
+
+    @property
+    def state(self) -> str:
+        """The worker-local lifecycle state (one of :data:`WORKER_STATES`)."""
+        return self._state
+
+    # -- observability (S3) ------------------------------------------------
+
+    def set_state(self, state: str, *, detail: str = "") -> None:
+        """Record a lifecycle transition, log it, and refresh the status file.
+
+        Logging only on a CHANGE keeps the log readable; the status file is
+        refreshed on every call so a reader sees the latest counters.
+        """
+        if state not in WORKER_STATES:
+            raise ValueError(f"unknown worker state: {state!r}")
+        changed = state != self._state
+        self._state = state
+        if changed:
+            self._state_since = time.time()
+            if detail:
+                logger.info("worker state → %s (%s)", state, detail)
+            else:
+                logger.info("worker state → %s", state)
+        self._write_status_file()
+
+    def _touch_liveness(self) -> None:
+        self._liveness_at = time.time()
+
+    def health_snapshot(self) -> Dict[str, Any]:
+        """A secret-free, operator-facing view of this worker (S3).
+
+        Contains NO tenant key, NO model key, NO authorization header, and NO
+        transaction text: the model ids and bounded reason strings are the only
+        free-form values. ``liveness`` says whether the process is running;
+        ``readiness`` says whether it can serve a job right now — a worker
+        blocked on a cold model is live but not ready.
+        """
+        now = time.time()
+        readiness = self._last_readiness
+        return {
+            "worker_id": self._worker_id,
+            "model_id": self._model_id,
+            "model_endpoint": self._model_base_url,
+            "state": self._state,
+            "state_since": _iso(self._state_since),
+            "started_at": _iso(self._started_at),
+            "uptime_seconds": round(max(0.0, now - self._started_at), 1),
+            "liveness": {
+                "alive": not self._stop_event.is_set(),
+                "last_heartbeat_at": _iso(self._liveness_at),
+            },
+            "readiness": {
+                "probe_configured": bool(readiness.configured) if readiness else False,
+                "ready": bool(readiness.ready) if readiness else False,
+                "reason": readiness.reason if readiness else "not probed yet",
+                "model_ids": list(readiness.model_ids) if readiness else [],
+                "checked_at": _iso(readiness.checked_at) if readiness and readiness.checked_at else None,
+            },
+            "last_claim_at": _iso(self._last_claim_at),
+            "last_claim_job_id": self._last_claim_job_id,
+            "last_completed_job_id": self._last_completed_job_id,
+            "last_completed_at": _iso(self._last_completed_at),
+            "last_failure_category": self._last_failure_category,
+            "counters": dict(self._last_run_report),
+        }
+
+    def _write_status_file(self) -> None:
+        """Atomically replace the status file, if one is configured.
+
+        Written to a sibling temp file and renamed, so a reader never sees a
+        half-written snapshot. A write failure is logged once and never affects
+        job processing: observability must not take the worker down.
+        """
+        path = (self._config.status_file or "").strip()
+        if not path:
+            return
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            payload = json.dumps(self.health_snapshot(), indent=2, sort_keys=True)
+            tmp_path = f"{path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                handle.write(payload + "\n")
+            os.replace(tmp_path, path)
+        except OSError as exc:  # pragma: no cover - filesystem failure path
+            logger.warning("status file write failed (non-fatal): %s", exc)
 
     # -- secret hygiene ---------------------------------------------------
 
@@ -1362,9 +1642,8 @@ class OutboundInferenceWorker:
 
         url = f"{self._model_base_url}{MODEL_LIST_PATH}"
         try:
-            response = self._post(
+            response = self._get(
                 url,
-                None,
                 headers=self._model_headers(),
                 timeout=min(30.0, float(self._model_timeout_s)),
                 session=self._model_session,
@@ -1494,6 +1773,161 @@ class OutboundInferenceWorker:
         except requests.RequestException as exc:
             raise TransportError(self._redact(f"POST {url} failed: {exc}")) from exc
 
+    def _get(
+        self,
+        url: str,
+        *,
+        headers: Dict[str, str],
+        timeout: float,
+        session: Optional[Any] = None,
+    ) -> Any:
+        """GET a read-only endpoint (model discovery / readiness).
+
+        Discovery-style probes are GETs by contract. Sending a POST instead —
+        the pre-S1 behaviour — asks a llama.cpp server to interpret a body it
+        never received, so a healthy endpoint can look broken. This helper
+        keeps the probe on the documented verb.
+        """
+        client = session if session is not None else self._session
+        try:
+            return client.get(url, headers=headers, timeout=timeout)
+        except requests.RequestException as exc:
+            raise TransportError(self._redact(f"GET {url} failed: {exc}")) from exc
+
+    # -- readiness gate ---------------------------------------------------
+
+    def model_ready(self) -> ModelReadiness:
+        """Probe whether the local model can serve a job RIGHT NOW (S1).
+
+        The worker calls its own device's llama.cpp-compatible server, whose
+        documented discovery contract is ``GET /v1/models``. A job is claimed
+        only when that probe succeeds, advertises a model id, and includes the
+        configured id (or resolves a single id when ``--model-id auto`` is in
+        effect).
+
+        Fail-closed cases (all read as NOT ready, and none of them claim):
+        unreachable endpoint, timeout, non-200 status, invalid JSON, an empty
+        model list, an ambiguous list under ``auto``, and a configured id the
+        server does not advertise.
+
+        Device-bridge mode is deliberately reported as ``configured=False,``
+        ``ready=True``: the bridge process owns its model lifecycle and there is
+        no documented bridge health route to probe, so inventing one would be a
+        false claim. Existing bridge behaviour is therefore unchanged.
+
+        Every call performs a FRESH probe (no caching), so a model that goes
+        down between polls is noticed before the next claim rather than
+        discovered by burning a claimed job.
+        """
+        if self._model_base_url is None:
+            return self._record_readiness(
+                configured=False,
+                ready=True,
+                reason="device-bridge mode: the bridge owns model readiness",
+            )
+
+        url = f"{self._model_base_url}{MODEL_LIST_PATH}"
+        try:
+            response = self._get(
+                url,
+                headers=self._model_headers(),
+                timeout=min(DEFAULT_READINESS_TIMEOUT_S, float(self._model_timeout_s)),
+                session=self._model_session,
+            )
+        except TransportError:
+            return self._record_readiness(
+                configured=True,
+                ready=False,
+                reason="model endpoint unreachable",
+            )
+
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status != 200:
+            return self._record_readiness(
+                configured=True,
+                ready=False,
+                reason=f"model endpoint returned HTTP {status}",
+            )
+        try:
+            body = response.json()
+        except Exception:
+            return self._record_readiness(
+                configured=True,
+                ready=False,
+                reason=f"GET {MODEL_LIST_PATH} is not valid JSON",
+            )
+
+        ids = self._advertised_model_ids(body)
+        if not ids:
+            return self._record_readiness(
+                configured=True,
+                ready=False,
+                reason=f"GET {MODEL_LIST_PATH} advertised no model id",
+            )
+        if self._model_id == MODEL_ID_AUTO:
+            if len(ids) > 1:
+                return self._record_readiness(
+                    configured=True,
+                    ready=False,
+                    reason=f"model discovery is ambiguous ({len(ids)} ids)",
+                    model_ids=tuple(ids),
+                )
+            self._model_id = ids[0]
+        elif self._model_id not in ids:
+            return self._record_readiness(
+                configured=True,
+                ready=False,
+                reason=(
+                    f"configured model id {self._model_id!r} is not advertised "
+                    "by the model endpoint"
+                ),
+                model_ids=tuple(ids),
+            )
+        return self._record_readiness(
+            configured=True,
+            ready=True,
+            reason="model ready",
+            model_ids=tuple(ids),
+        )
+
+    @staticmethod
+    def _advertised_model_ids(body: Any) -> List[str]:
+        """The bounded model ids in a ``GET /v1/models`` body.
+
+        Anything malformed is simply not an id: a readiness probe must never
+        invent one from a partial response.
+        """
+        ids: List[str] = []
+        if isinstance(body, dict) and isinstance(body.get("data"), list):
+            for item in body["data"]:
+                if not isinstance(item, dict):
+                    continue
+                candidate = item.get("id")
+                if not isinstance(candidate, str):
+                    continue
+                trimmed = candidate.strip()
+                if trimmed and BOUNDED_IDENTIFIER_RE.match(trimmed):
+                    ids.append(trimmed)
+        return sorted(set(ids))
+
+    def _record_readiness(
+        self,
+        *,
+        configured: bool,
+        ready: bool,
+        reason: str,
+        model_ids: Tuple[str, ...] = (),
+    ) -> ModelReadiness:
+        readiness = ModelReadiness(
+            configured=bool(configured),
+            ready=bool(ready),
+            reason=reason,
+            model_ids=tuple(model_ids),
+            checked_at=time.time(),
+        )
+        self._last_readiness = readiness
+        return readiness
+
     def _api_post(self, url: str, payload: Optional[Dict[str, Any]]) -> Any:
         return self._post(
             url,
@@ -1563,9 +1997,70 @@ class OutboundInferenceWorker:
         id, the raw input, the lease proof, the timings, and both URLs.
         """
         job_id = _bounded_identifier(job.get("job_id"), what="job_id")
+
+        mode = job.get("mode") or MODE_SINGLE
+        if not isinstance(mode, str) or mode not in (MODE_SINGLE, MODE_INDEPENDENT, MODE_ORDERED):
+            raise MalformedResponseError(f"claimed job has an unknown mode: {mode!r}")
+
+        transactions: Tuple[BatchTransactionSpec, ...] = ()
         raw_input = job.get("raw_input")
-        if not isinstance(raw_input, str) or not raw_input.strip():
-            raise MalformedResponseError("claimed job has no usable raw_input")
+        if mode == MODE_SINGLE:
+            if not isinstance(raw_input, str) or not raw_input.strip():
+                raise MalformedResponseError("claimed job has no usable raw_input")
+        else:
+            raw_items = job.get("transactions")
+            if not isinstance(raw_items, list) or not raw_items:
+                raise MalformedResponseError("claimed batch job has no transactions")
+            parsed_transactions = []
+            seen_ids: set = set()
+            for position, item in enumerate(raw_items):
+                if not isinstance(item, dict):
+                    raise MalformedResponseError("claimed batch transaction is not an object")
+                tx_id = item.get("transaction_id")
+                if not isinstance(tx_id, str) or not TRANSACTION_ID_RE.match(tx_id):
+                    raise MalformedResponseError("claimed batch transaction has an unusable id")
+                if tx_id in seen_ids:
+                    raise MalformedResponseError("claimed batch repeats a transaction id")
+                seen_ids.add(tx_id)
+                tx_input = item.get("input")
+                if not isinstance(tx_input, str) or not tx_input.strip():
+                    raise MalformedResponseError("claimed batch transaction has no input")
+                batch_index = item.get("batch_index", position)
+                if (
+                    isinstance(batch_index, bool)
+                    or not isinstance(batch_index, int)
+                    or batch_index < 0
+                ):
+                    raise MalformedResponseError("claimed batch transaction has an unusable index")
+                parsed_transactions.append(
+                    BatchTransactionSpec(
+                        transaction_id=tx_id, index=batch_index, input=tx_input
+                    )
+                )
+            transactions = tuple(parsed_transactions)
+            # Batch mode never uses raw_input; the first input keeps the field
+            # non-optional without inventing transaction text.
+            raw_input = transactions[0].input
+
+        budget_raw = job.get("batch_budget_seconds")
+        try:
+            batch_budget_seconds = float(budget_raw) if budget_raw is not None else 0.0
+        except (TypeError, ValueError):
+            batch_budget_seconds = 0.0
+        if batch_budget_seconds != batch_budget_seconds or batch_budget_seconds < 0:
+            batch_budget_seconds = 0.0
+
+        prior_state = job.get("prior_state")
+        if not isinstance(prior_state, dict):
+            prior_state = None
+
+        transaction_result_url = job.get("transaction_result_url")
+        if not isinstance(transaction_result_url, str) or not transaction_result_url.strip():
+            transaction_result_url = None
+        elif "{transaction_id}" not in transaction_result_url:
+            # A template without the placeholder cannot address a transaction;
+            # discard it and use the canonical derived path below.
+            transaction_result_url = None
 
         request_id = job.get("request_id")
         if request_id is not None and not isinstance(request_id, str):
@@ -1601,6 +2096,11 @@ class OutboundInferenceWorker:
             request_id=request_id if isinstance(request_id, str) and request_id else None,
             raw_input=raw_input,
             state=state,
+            mode=mode,
+            transactions=transactions,
+            batch_budget_seconds=batch_budget_seconds,
+            transaction_result_url=transaction_result_url,
+            prior_state=prior_state,
         )
 
     # -- renewal ----------------------------------------------------------
@@ -1681,7 +2181,11 @@ class OutboundInferenceWorker:
 
     # -- bridge -----------------------------------------------------------
 
-    def call_bridge(self, raw_input: str) -> Dict[str, Any]:
+    def call_bridge(
+        self,
+        raw_input: str,
+        prior_state: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """POST the raw input to the LOCAL model bridge; return its FULL body.
 
         Nothing is parsed, extracted, repaired, or rewritten: the body is passed
@@ -1695,8 +2199,9 @@ class OutboundInferenceWorker:
 
         # Direct model mode: when a loopback model endpoint is configured the
         # worker calls the model itself; otherwise the device bridge.
+        text = build_contextual_input(raw_input, prior_state)
         if self._model_base_url is not None:
-            return self.call_model(raw_input)
+            return self.call_model(raw_input, prior_state=prior_state)
 
         connection_error: Optional[str] = None
         for path in self._bridge_paths:
@@ -1704,7 +2209,7 @@ class OutboundInferenceWorker:
             try:
                 response = self._post(
                     url,
-                    {"text": raw_input},
+                    {"text": text},
                     headers=self._bridge_headers(),
                     timeout=float(self._config.bridge_timeout_s),
                     session=self._bridge_session,
@@ -1738,7 +2243,11 @@ class OutboundInferenceWorker:
 
     # -- direct model endpoint (the phone adapter) ------------------------
 
-    def call_model(self, raw_input: str) -> Dict[str, Any]:
+    def call_model(
+        self,
+        raw_input: str,
+        prior_state: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """POST the raw input to the phone's OpenAI-compatible llama-server.
 
         The model server runs on the same device as this worker, so the
@@ -1765,7 +2274,7 @@ class OutboundInferenceWorker:
         No field is added, defaulted, or repaired here; a truncated or
         malformed candidate surfaces as BridgeResponseError and is discarded.
         """
-        prompt = build_model_prompt(raw_input)
+        prompt = build_model_prompt(build_contextual_input(raw_input, prior_state))
         if not is_alpaca_prompt(prompt):
             # Cannot happen with the mirrored constants; fail closed anyway so
             # a future edit cannot silently substitute a different prompt.
@@ -2016,13 +2525,26 @@ class OutboundInferenceWorker:
         payload: Dict[str, Any] = {"lease": state.proof.to_wire(), "bridge_body": bridge_body}
         if job.request_id:
             payload["request_id"] = job.request_id
+        return self._submit_payload(state.result_url, payload, state)
+
+    def _submit_payload(
+        self, url: str, payload: Dict[str, Any], state: LeaseState
+    ) -> SubmitOutcome:
+        """POST one fenced submission and translate its transport outcome.
+
+        Shared by the single-transaction result path, the independent batch
+        submission and the ordered per-transaction submission, so all three
+        interpret a 409/404/4xx/503 identically. A 409 always means the server
+        fence refused us: the payload is discarded, never retried at the same
+        generation.
+        """
         encoded = json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
         if len(encoded) > int(self._config.max_result_bytes):
             raise BridgeResponseError(
                 f"refusing to submit a {len(encoded)}-byte result; the limit is {self._config.max_result_bytes}"
             )
 
-        response = self._api_post(state.result_url, payload)
+        response = self._api_post(url, payload)
         status = int(response.status_code)
         if status == 409:
             code = error_code_of(response) or CODE_LEASE_LOST
@@ -2048,6 +2570,91 @@ class OutboundInferenceWorker:
 
         envelope = self._decode_json_object(response, what="result response")
         return SubmitOutcome(envelope, self._replay_flag(response))
+
+    # -- batch submission --------------------------------------------------
+
+    def submit_batch_results(
+        self, job: ClaimedJob, results: list
+    ) -> SubmitOutcome:
+        """Submit an INDEPENDENT batch: every candidate in ONE fenced call.
+
+        Each entry is ``{transaction_id, bridge_body}`` or, when this
+        generation produced nothing usable for that transaction,
+        ``{transaction_id, error: {code, message}}``. Transactions omitted from
+        the list are DEFERRED by the server (budget exhausted), which is a
+        partial outcome rather than a failure verdict.
+        """
+        state = job.state
+        state.ensure_held(self._now())
+        payload: Dict[str, Any] = {
+            "lease": state.proof.to_wire(),
+            "transactions": results,
+        }
+        if job.request_id:
+            payload["request_id"] = job.request_id
+        return self._submit_payload(state.result_url, payload, state)
+
+    def submit_transaction_result(
+        self,
+        job: ClaimedJob,
+        tx: BatchTransactionSpec,
+        *,
+        bridge_body: Optional[Dict[str, Any]] = None,
+        error: Optional[Dict[str, str]] = None,
+        deferred: bool = False,
+    ) -> SubmitOutcome:
+        """Submit ONE transaction of an ORDERED batch (lease-fenced).
+
+        The response is either the next link's approved prior state
+        (``next``) or the finalized batch envelope.
+        """
+        state = job.state
+        state.ensure_held(self._now())
+        payload: Dict[str, Any] = {"lease": state.proof.to_wire()}
+        if bridge_body is not None:
+            payload["bridge_body"] = bridge_body
+        if error is not None:
+            payload["error"] = error
+        if deferred:
+            payload["deferred"] = True
+        if job.request_id:
+            payload["request_id"] = job.request_id
+        # The path is VALIDATED, not trusted verbatim: an absolute URL, a
+        # query/fragment, traversal, a different job id or a wrong suffix is
+        # refused by the same rule the renewal/result URLs already use, so a
+        # hijacked claim cannot redirect this tenant's credential or candidate.
+        suffix = f"/transactions/{tx.transaction_id}/result"
+        candidate = (
+            (job.transaction_result_url or "").replace(
+                "{transaction_id}", tx.transaction_id
+            )
+            or f"/v1/worker/jobs/{job.job_id}{suffix}"
+        )
+        url = resolve_lease_endpoint(self._api_base_url, candidate, job.job_id, suffix)
+        return self._submit_payload(url, payload, state)
+
+    def release_claim(self, job: ClaimedJob, reason: str = "SLOT_BUSY") -> bool:
+        """Return a claim to the queue because the DEVICE could not run it.
+
+        Used only when the device-wide slot stayed busy: the server clears the
+        lease and refunds the attempt, so a shared phone never fails a job
+        another tenant's generation happened to be occupying.
+        """
+        state = job.state
+        payload: Dict[str, Any] = {"lease": state.proof.to_wire(), "reason": reason}
+        try:
+            response = self._api_post(
+                f"{self._api_base_url}/v1/worker/jobs/{job.job_id}/release", payload
+            )
+        except TransportError:
+            return False
+        if int(response.status_code) != 200:
+            return False
+        try:
+            body = self._decode_json_object(response, what="release response")
+        except MalformedResponseError:
+            return False
+        return bool(body.get("released"))
 
     # -- failure reporting ------------------------------------------------
 
@@ -2184,7 +2791,9 @@ class OutboundInferenceWorker:
         """Bridge, then submit, while the heartbeat keeps the lease alive.
 
         On ANY exit path the heartbeat is stopped and joined, so no renewal
-        thread outlives the job it was serving.
+        thread outlives the job it was serving. A batch job is handed to
+        :meth:`process_batch`, which keeps the SAME lease/heartbeat/slot
+        discipline and processes its transactions strictly sequentially.
         """
         # Check BEFORE spending model time: a lease already known lost is not
         # worth a bridge call. (The server fence, not this check, is authority.)
@@ -2193,12 +2802,178 @@ class OutboundInferenceWorker:
         # Expose the live lease to the model path so a Retry-After wait can be
         # refused when it would outlive this lease's confirmed deadline.
         self._active_lease = job.state
+        slot_token = None
         try:
+            # Device-wide limiter (M8). Acquiring AFTER the claim is deliberate:
+            # the slot is held only for the model call, never across polling, so
+            # an idle instance cannot occupy capacity it is not using.
+            # If the phone is already at its proven concurrency, we do NOT wait
+            # for the lease to expire: a retryable failure is reported through
+            # the normal fenced failure path, so the job goes to RETRY_WAIT with
+            # its capacity held and no job is ever lost.
+            if self._slot_limiter is not None:
+                # The worker id is the queue label: it is what the operator sees
+                # in `platrixa_slot_limiter.py status`, and it is NEVER an
+                # authorization input (the tenant always comes from the key).
+                slot_token = self._slot_limiter.acquire(
+                    self._slot_wait_s, tenant=self._worker_id
+                )
+                if slot_token is None:
+                    raise SlotUnavailableError(
+                        "device inference slot unavailable within the wait budget; "
+                        "generation not started"
+                    )
+            if job.is_batch:
+                return self._process_batch_locked(job, deadline=self._batch_deadline(job))
             bridge_body = self.call_bridge(job.raw_input)
+            # S3: the model phase is over; the submission phase is observable on
+            # its own so "slow model" and "slow API" are distinguishable.
+            self.set_state(STATE_REPORTING, detail=f"job {job.job_id}")
             return self.submit_result(job, bridge_body)
         finally:
+            if slot_token is not None and self._slot_limiter is not None:
+                try:
+                    self._slot_limiter.release(slot_token)
+                except Exception:
+                    logger.warning("slot release failed; the limiter will recover it")
             self._active_lease = None
             self.stop_heartbeat(heartbeat)
+
+    # -- batch execution ---------------------------------------------------
+
+    def _batch_deadline(self, job: ClaimedJob) -> Optional[float]:
+        """The wall-clock budget for this batch, or None when unbounded.
+
+        The server owns the bound (``batch_budget_seconds``); a device never
+        invents one. The deadline uses the worker's injected monotonic clock,
+        the same clock lease timing uses.
+        """
+        budget = float(job.batch_budget_seconds or 0.0)
+        if budget <= 0:
+            return None
+        return self._now() + budget
+
+    def _batch_budget_spent(self, deadline: Optional[float]) -> bool:
+        return deadline is not None and self._now() >= deadline
+
+    def _process_batch_locked(
+        self, job: ClaimedJob, *, deadline: Optional[float]
+    ) -> SubmitOutcome:
+        """Run the batch's transactions SEQUENTIALLY under the held slot.
+
+        Transactions inside a job are never parallelised: an ordered sequence
+        must be applied in order, and even an independent batch is one unit of
+        device work. The device-wide slot was already acquired by
+        :meth:`process_job`, so exactly one generation runs at a time per slot.
+        """
+        if job.mode == MODE_ORDERED:
+            return self._process_ordered_batch(job, deadline)
+        return self._process_independent_batch(job, deadline)
+
+    def _process_independent_batch(
+        self, job: ClaimedJob, deadline: Optional[float]
+    ) -> SubmitOutcome:
+        """Generate every transaction independently, then submit once.
+
+        A generation that fails for ONE transaction is reported for THAT
+        transaction only, so the others keep their real outcomes. When the
+        budget runs out the untouched remainder is simply not submitted and the
+        server records it as DEFERRED — never as a failure.
+        """
+        results: list = []
+        for tx in job.transactions:
+            if self._batch_budget_spent(deadline):
+                logger.info(
+                    "job %s: batch budget exhausted after %d transaction(s); "
+                    "remaining transactions are deferred",
+                    job.job_id, len(results),
+                )
+                break
+            self.set_state(
+                STATE_PROCESSING, detail=f"job {job.job_id} tx {tx.transaction_id}"
+            )
+            try:
+                body = self.call_bridge(tx.input)
+            except (BridgeUnavailableError, BridgeResponseError) as exc:
+                code, reason = classify_processing_failure(exc)
+                logger.warning(
+                    "job %s: transaction %s produced no candidate (%s); "
+                    "other transactions are unaffected",
+                    job.job_id, tx.transaction_id, code,
+                )
+                results.append(
+                    {
+                        "transaction_id": tx.transaction_id,
+                        "error": {
+                            "code": code,
+                            "message": bounded_failure_message(reason),
+                        },
+                    }
+                )
+                continue
+            results.append(
+                {"transaction_id": tx.transaction_id, "bridge_body": body}
+            )
+        self.set_state(
+            STATE_REPORTING,
+            detail=f"job {job.job_id} ({len(results)} transaction(s))",
+        )
+        return self.submit_batch_results(job, results)
+
+    def _process_ordered_batch(
+        self, job: ClaimedJob, deadline: Optional[float]
+    ) -> SubmitOutcome:
+        """Submit an ordered sequence link by link, using only APPROVED state.
+
+        Each answer carries the previous transaction's kernel-approved state and
+        hash, which becomes the next prompt's context. When a link is not
+        VERIFIED the server halts the chain itself and returns the finalized
+        batch envelope, so this loop never decides that a later transaction may
+        proceed on an unapproved state.
+        """
+        prior_state = job.prior_state
+        outcome: Optional[SubmitOutcome] = None
+        for tx in job.transactions:
+            if self._batch_budget_spent(deadline):
+                logger.info(
+                    "job %s: batch budget exhausted before transaction %s; "
+                    "the remainder is deferred",
+                    job.job_id, tx.transaction_id,
+                )
+                return self.submit_transaction_result(job, tx, deferred=True)
+            self.set_state(
+                STATE_PROCESSING, detail=f"job {job.job_id} tx {tx.transaction_id}"
+            )
+            try:
+                body = self.call_bridge(tx.input, prior_state=prior_state)
+            except (BridgeUnavailableError, BridgeResponseError) as exc:
+                code, reason = classify_processing_failure(exc)
+                logger.warning(
+                    "job %s: transaction %s produced no candidate (%s); "
+                    "the ordered chain cannot continue",
+                    job.job_id, tx.transaction_id, code,
+                )
+                return self.submit_transaction_result(
+                    job,
+                    tx,
+                    error={"code": code, "message": bounded_failure_message(reason)},
+                )
+            self.set_state(
+                STATE_REPORTING, detail=f"job {job.job_id} tx {tx.transaction_id}"
+            )
+            outcome = self.submit_transaction_result(job, tx, bridge_body=body)
+            nxt = outcome.get("next")
+            if not isinstance(nxt, dict):
+                # The server finalized the batch (complete, halted, or deferred).
+                return outcome
+            next_prior = nxt.get("prior_state")
+            prior_state = next_prior if isinstance(next_prior, dict) else None
+            job.prior_state = prior_state
+        if outcome is not None:
+            return outcome
+        # Unreachable with a non-empty claimed transaction list; refuse to
+        # invent an outcome rather than report one.
+        raise MalformedResponseError("ordered batch had no transaction to submit")
 
     def run_forever(
         self,
@@ -2222,9 +2997,39 @@ class OutboundInferenceWorker:
         # reports exactly how far the run got. Mutated in place.
         report = self._last_run_report = {key: 0 for key in RUN_REPORT_KEYS}
         backoff = float(self._config.poll_interval_s)
+        self._started_at = time.time()
+        self.set_state(STATE_STARTING)
         while not self._stop_event.is_set():
             if max_polls is not None and polls >= max_polls:
                 break
+            self._touch_liveness()
+            # S1 readiness gate: NEVER claim while the local model cannot serve.
+            # Checking before the claim is what keeps an offline model from
+            # burning a job's retry budget: no claim, so no attempt is spent
+            # server-side. The probe is fresh on every iteration, so a model
+            # that recovered is picked up on the next poll.
+            if self._model_base_url is not None:
+                readiness = self.model_ready()
+                if not readiness.ready:
+                    report["readiness_waits"] += 1
+                    self.set_state(
+                        STATE_WAITING_FOR_MODEL,
+                        detail=f"{readiness.reason} (wait {report['readiness_waits']})",
+                    )
+                    logger.warning(
+                        "model not ready (%s); no job claimed (wait %d)",
+                        readiness.reason, report["readiness_waits"],
+                    )
+                    # A bounded run (--once / --max-polls) must terminate even
+                    # when the model never becomes ready; a continuous run keeps
+                    # waiting, which is what a supervised service wants.
+                    if max_polls is not None and report["readiness_waits"] >= max_polls:
+                        break
+                    # Stay in WAITING_FOR_MODEL while sleeping: a model wait is
+                    # not the same condition as queue/claim backoff.
+                    self._sleep(float(self._config.poll_interval_s))
+                    continue
+            self.set_state(STATE_READY)
             polls += 1
             report["claims"] += 1
             try:
@@ -2238,14 +3043,20 @@ class OutboundInferenceWorker:
                 # unchanged: a fatal error still leaves the loop immediately.
                 report["claim_failures"] += 1
                 if not exc.retryable:
+                    # S3: a fatal rejection is terminal and must be observable
+                    # both in the status file and in the log.
+                    self._last_failure_category = exc.code
+                    self.set_state(STATE_FAILED, detail=f"fatal claim error: {exc.code}")
                     raise
                 logger.warning("claim attempt %d failed (retryable): %s", report["claims"], exc)
+                self.set_state(STATE_BACKING_OFF, detail="claim retry")
                 self._sleep(backoff)
                 backoff = min(backoff * 2, float(self._config.max_backoff_s))
                 continue
             except TransportError as exc:
                 report["claim_failures"] += 1
                 logger.warning("claim attempt %d transport failure: %s", report["claims"], exc)
+                self.set_state(STATE_BACKING_OFF, detail="claim transport failure")
                 self._sleep(backoff)
                 backoff = min(backoff * 2, float(self._config.max_backoff_s))
                 continue
@@ -2260,18 +3071,41 @@ class OutboundInferenceWorker:
                     "claim %d: NO_WORK (no runnable job for this tenant); next poll in %.2fs",
                     report["claims"], claim.retry_after_seconds,
                 )
+                self.set_state(STATE_BACKING_OFF, detail="idle queue")
                 self._sleep(claim.retry_after_seconds)
                 continue
 
             job = claim.job
             report["claimed"] += 1
+            # S3: claim and completion are recorded separately so an operator can
+            # tell "claimed but never finished" from "just finished".
+            self._last_claim_at = time.time()
+            self._last_claim_job_id = job.job_id
+            self.set_state(STATE_PROCESSING, detail=f"job {job.job_id}")
             try:
                 envelope = self.process_job(job)
             except LeaseLost as exc:
                 # Expected under contention: the job will be reclaimed by
                 # whoever holds the lease now. Nothing was committed here.
                 report["lease_lost"] += 1
+                self._last_failure_category = "LEASE_LOST"
                 logger.info("job %s: lease lost, discarding candidate (%s)", job.job_id, exc)
+                continue
+            except SlotUnavailableError as exc:
+                # A busy phone is NOT a bad job: hand the claim back so its
+                # attempt budget is refunded and another worker can take it.
+                report["slot_waits"] += 1
+                self._last_failure_category = "SLOT_BUSY"
+                logger.info(
+                    "job %s: device inference slot busy; claim released (%s)",
+                    job.job_id, exc,
+                )
+                if not self.release_claim(job):
+                    logger.warning(
+                        "job %s: the claim could not be released; its lease will expire and "
+                        "the queue will reclaim it",
+                        job.job_id,
+                    )
                 continue
             except (BridgeUnavailableError, BridgeResponseError) as exc:
                 # Fail closed: an unavailable model, a rate limit that outlived
@@ -2281,6 +3115,7 @@ class OutboundInferenceWorker:
                 # RETRY_WAIT (budget left) or FAILED instead of leaving it in
                 # PROCESSING until the lease lapses.
                 report["bridge_failures"] += 1
+                self._last_failure_category = classify_processing_failure(exc)[0]
                 self._report_processing_failure(job, exc, report)
                 continue
             except ApiError as exc:
@@ -2292,6 +3127,7 @@ class OutboundInferenceWorker:
                 # is not established: that is ambiguous (unknown), never a
                 # terminal rejection. Neither is a reason to stop serving; only the
                 # CLAIM stage treats a non-retryable ApiError as fatal.
+                self._last_failure_category = exc.code
                 if exc.retryable:
                     report["unknown"] += 1
                     logger.warning(
@@ -2310,6 +3146,7 @@ class OutboundInferenceWorker:
                 # job is COMPLETED and any later observation replays it; if it
                 # did not, the lease expires and the job is reclaimed. Nothing
                 # is inferred from the silence.
+                self._last_failure_category = "TRANSPORT_ERROR"
                 logger.warning(
                     "job %s: submission outcome UNKNOWN (transport failure); "
                     "not counted as accepted (%s)", job.job_id, exc,
@@ -2321,6 +3158,7 @@ class OutboundInferenceWorker:
                 # marker) is not evidence of acceptance either. The candidate is
                 # never resubmitted at this generation.
                 report["unknown"] += 1
+                self._last_failure_category = "MALFORMED_RESPONSE"
                 logger.warning(
                     "job %s: submission response unusable; outcome not claimed (%s)",
                     job.job_id, exc,
@@ -2339,6 +3177,8 @@ class OutboundInferenceWorker:
             else:
                 completed += 1
                 report["accepted"] += 1
+                self._last_completed_job_id = job.job_id
+                self._last_completed_at = time.time()
                 self._last_run_stats = {"accepted": completed, "replayed": replayed}
                 logger.info("job %s: result ACCEPTED (fresh fenced commit)", job.job_id)
             # Record the confirmed submission outcome BEFORE invoking the callback:
@@ -2348,6 +3188,7 @@ class OutboundInferenceWorker:
             if on_result is not None:
                 on_result(job, envelope)
         self._last_run_stats = {"accepted": completed, "replayed": replayed}
+        self.set_state(STATE_STOPPED)
         return completed
 
     def stop(self) -> None:
@@ -2355,9 +3196,10 @@ class OutboundInferenceWorker:
 
         This is the ONLY place the worker-wide shutdown signal is set, so it
         always means "the operator wants this worker to stop" and never "a job
-        finished".
+        finished". The state transition makes the shutdown observable (S3).
         """
         self._stop_event.set()
+        self.set_state(STATE_STOPPED, detail="stop requested")
 
     # -- helpers ----------------------------------------------------------
 
@@ -2432,6 +3274,9 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         model_provider=args.model_provider or os.environ.get(MODEL_PROVIDER_ENV, "") or None,
         rate_limit_max_retries=rate_limit_max_retries,
         rate_limit_max_wait_s=rate_limit_max_wait_s,
+        # getattr: build_config is also used by tests/harnesses that construct a
+        # Namespace before the S3 flag existed.
+        status_file=getattr(args, "status_file", None) or os.environ.get(STATUS_FILE_ENV, "") or None,
     )
 
 
@@ -2506,6 +3351,23 @@ def main(argv: Optional[list] = None) -> int:
                              f"env {RATE_LIMIT_MAX_WAIT_ENV} (default 60)")
     parser.add_argument("--once", action="store_true", help="claim and process at most one job, then exit")
     parser.add_argument("--max-polls", type=int, default=None, help="stop after this many claim attempts")
+    parser.add_argument("--status-file", default=None,
+                        help="write a secret-free JSON health snapshot here after every state change; "
+                             f"env {STATUS_FILE_ENV}")
+    parser.add_argument("--print-status", action="store_true",
+                        help="print the JSON at --status-file and exit (no network, no worker)")
+    parser.add_argument("--slot-dir", default=os.environ.get("PLATRIXA_SLOT_DIR", ""),
+                        help="device-wide concurrency limiter directory shared by every "
+                             "worker instance on this phone (env PLATRIXA_SLOT_DIR); "
+                             "unset = no device-wide limit")
+    parser.add_argument("--slot-max", type=int,
+                        default=int(os.environ.get("PLATRIXA_SLOT_MAX", "1") or "1"),
+                        help="maximum concurrent generations on this device (env PLATRIXA_SLOT_MAX; "
+                             "default 1 — raise only after an on-device benchmark proves it safe)")
+    parser.add_argument("--slot-wait", type=float,
+                        default=float(os.environ.get("PLATRIXA_SLOT_WAIT_S", "5") or "5"),
+                        help="seconds to wait for a slot before reporting a retryable failure "
+                             "(env PLATRIXA_SLOT_WAIT_S)")
     parser.add_argument("--verbose", action="store_true", help="log at INFO")
     args = parser.parse_args(argv)
 
@@ -2514,9 +3376,48 @@ def main(argv: Optional[list] = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    # S3: local status reader. Deliberately BEFORE config validation: an operator
+    # asking "what is this worker doing?" must not need a key or a reachable API.
+    if args.print_status:
+        status_path = args.status_file or os.environ.get(STATUS_FILE_ENV, "")
+        if not status_path:
+            print(
+                "worker configuration error: --print-status requires --status-file "
+                f"or {STATUS_FILE_ENV}",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            with open(status_path, "r", encoding="utf-8") as handle:
+                snapshot = json.load(handle)
+        except (OSError, ValueError) as exc:
+            print(f"worker status unavailable: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(snapshot, indent=2, sort_keys=True))
+        return 0
+
     try:
         config = build_config(args)
         worker = OutboundInferenceWorker(config)
+        # Device-wide concurrency limiter (M8). Off unless a slot directory is
+        # configured, so an unconfigured worker behaves exactly as before.
+        slot_dir = (getattr(args, "slot_dir", "") or "").strip()
+        if slot_dir:
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from platrixa_slot_limiter import SlotLimiter as _SlotLimiter
+
+                max_slots = int(getattr(args, "slot_max", 1) or 1)
+                if max_slots < 1:
+                    raise WorkerConfigError("--slot-max must be >= 1")
+                worker._slot_limiter = _SlotLimiter(slot_dir, max_slots)
+                worker._slot_wait_s = max(0.0, float(getattr(args, "slot_wait", 5.0) or 0.0))
+            except WorkerConfigError:
+                raise
+            except Exception as exc:
+                raise WorkerConfigError(
+                    f"device slot limiter unavailable at {slot_dir}: {exc}"
+                ) from exc
         # `--model-id auto`: ask the endpoint what it loaded, before claiming
         # anything. Unreachable/ambiguous → configuration error (exit 2).
         if worker.needs_model_discovery():

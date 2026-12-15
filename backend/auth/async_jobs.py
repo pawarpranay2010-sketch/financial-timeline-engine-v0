@@ -51,6 +51,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from backend.auth import queue_capacity
+
 logger = logging.getLogger("platrixa.api")
 
 # ---------------------------------------------------------------------------
@@ -432,6 +434,12 @@ CREATE TABLE IF NOT EXISTS platrixa_async_jobs (
     PRIMARY KEY (job_id)
 );
 CREATE INDEX IF NOT EXISTS idx_async_jobs_tenant ON platrixa_async_jobs (tenant_id);
+-- Job history (GET /v1/jobs): the listing is TENANT-scoped and keyset-ordered
+-- (created_at DESC, job_id DESC). This index serves both the tenant predicate
+-- and the ordering, so a page never scans the whole table. It references only
+-- pre-existing columns, so it is safe to create on an upgraded store.
+CREATE INDEX IF NOT EXISTS idx_async_jobs_tenant_cursor
+    ON platrixa_async_jobs (tenant_id, created_at DESC, job_id DESC);
 CREATE INDEX IF NOT EXISTS idx_async_jobs_status ON platrixa_async_jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_async_jobs_result ON platrixa_async_jobs (result_id);
 -- NOTE: the kind index is created by _MIGRATION_INFERENCE (after its
@@ -469,6 +477,28 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending
     ON platrixa_webhook_deliveries (status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_job
     ON platrixa_webhook_deliveries (job_id);
+CREATE TABLE IF NOT EXISTS platrixa_batch_transactions (
+    job_id            VARCHAR(64)  NOT NULL,
+    tenant_id         VARCHAR(64)  NOT NULL,
+    batch_index       INTEGER      NOT NULL,
+    transaction_id    VARCHAR(64)  NOT NULL,
+    status            VARCHAR(24)  NOT NULL DEFAULT 'PENDING',
+    api_status        VARCHAR(24),
+    engine_status     VARCHAR(32),
+    error_code        VARCHAR(64),
+    prior_state_hash  VARCHAR(64),
+    state_hash        VARCHAR(64),
+    state_summary     TEXT,
+    result_json       TEXT,
+    http_status       INTEGER,
+    created_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    PRIMARY KEY (job_id, transaction_id)
+);
+CREATE INDEX IF NOT EXISTS idx_batch_transactions_tenant
+    ON platrixa_batch_transactions (tenant_id, job_id);
+CREATE INDEX IF NOT EXISTS idx_batch_transactions_status
+    ON platrixa_batch_transactions (job_id, status);
 """
 
 # Phase 5K additive migration. The _DDL above is the fresh-install shape;
@@ -526,6 +556,83 @@ JOB_KIND_DOCUMENT = "document"
 JOB_KIND_INFERENCE = "inference"
 JOB_KINDS = (JOB_KIND_DOCUMENT, JOB_KIND_INFERENCE)
 
+# Durable pending-capacity migration (Phase 1B correction).
+#
+#   capacity_held — TRUE from INSERT until the job reaches a TERMINAL state.
+#                   Pending capacity is DERIVED from this column
+#                   (SELECT count(*) ... WHERE capacity_held = TRUE), so the
+#                   job table stays the single source of truth: there is no
+#                   second counter to drift, and a process restart cannot
+#                   lose accounting.
+#
+# The backfill is required for stores created before this column existed:
+# ADD COLUMN ... DEFAULT TRUE marks EVERY historical row as holding capacity,
+# including COMPLETED/FAILED rows, which would permanently shrink the queue.
+# The UPDATE is idempotent and converges an upgraded store to the same shape
+# a fresh install has.
+
+# Phase 1B V2 — visitor ownership columns. The canonical DDL lives in
+# backend/database/platrixa_visitor_schema.sql, but nothing on the store's own
+# startup path applied it: production only has these columns because the file
+# was run out of band. On a fresh database — a new environment, or a backup
+# restored into a clean instance — create_job therefore failed with
+# ProgrammingError: column "visitor_id" of relation "platrixa_async_jobs" does
+# not exist, and every job creation returned 503 ASYNC_UNAVAILABLE.
+#
+# These statements are the DDL half of that file only — idempotent, and
+# deliberately WITHOUT its data-backfill UPDATEs, so the schema-ensure path
+# never writes rows.
+_MIGRATION_VISITOR_SCOPE = [
+    "ALTER TABLE platrixa_async_jobs ADD COLUMN IF NOT EXISTS visitor_id UUID NULL",
+    "ALTER TABLE platrixa_async_jobs ADD COLUMN IF NOT EXISTS "
+    "owner_type VARCHAR(32) NULL DEFAULT 'legacy'",
+    "CREATE INDEX IF NOT EXISTS idx_paj_visitor_tenant "
+    "ON platrixa_async_jobs (visitor_id, tenant_id) WHERE visitor_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_paj_tenant_visitor_status "
+    "ON platrixa_async_jobs (tenant_id, visitor_id, status) WHERE visitor_id IS NOT NULL",
+]
+
+# Multi-transaction batch migration (additive, idempotent — same mechanism as
+# every migration above, so an upgraded store converges to the fresh shape).
+#
+#   batch_mode        — 'single' (every pre-existing row), 'independent' or
+#                       'ordered'. The DEFAULT keeps every historical job
+#                       byte-for-byte a single-transaction job.
+#   transaction_count — 1 for every pre-existing row.
+#
+# The batch transaction table itself is created by _DDL above (CREATE TABLE IF
+# NOT EXISTS is safe on an existing store because it is a NEW table, not a new
+# column on an existing one).
+_MIGRATION_BATCH = [
+    "ALTER TABLE platrixa_async_jobs ADD COLUMN IF NOT EXISTS "
+    "batch_mode VARCHAR(16) NOT NULL DEFAULT 'single'",
+    "ALTER TABLE platrixa_async_jobs ADD COLUMN IF NOT EXISTS "
+    "transaction_count INTEGER NOT NULL DEFAULT 1",
+    "CREATE TABLE IF NOT EXISTS platrixa_batch_transactions ("
+    " job_id VARCHAR(64) NOT NULL, tenant_id VARCHAR(64) NOT NULL, "
+    " batch_index INTEGER NOT NULL, transaction_id VARCHAR(64) NOT NULL, "
+    " status VARCHAR(24) NOT NULL DEFAULT 'PENDING', api_status VARCHAR(24), "
+    " engine_status VARCHAR(32), error_code VARCHAR(64), "
+    " prior_state_hash VARCHAR(64), state_hash VARCHAR(64), state_summary TEXT, "
+    " result_json TEXT, http_status INTEGER, "
+    " created_at TIMESTAMPTZ NOT NULL DEFAULT now(), "
+    " updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), "
+    " PRIMARY KEY (job_id, transaction_id))",
+    "CREATE INDEX IF NOT EXISTS idx_batch_transactions_tenant "
+    "ON platrixa_batch_transactions (tenant_id, job_id)",
+    "CREATE INDEX IF NOT EXISTS idx_batch_transactions_status "
+    "ON platrixa_batch_transactions (job_id, status)",
+]
+
+_MIGRATION_QUEUE_CAPACITY = [
+    "ALTER TABLE platrixa_async_jobs ADD COLUMN IF NOT EXISTS "
+    "capacity_held BOOLEAN NOT NULL DEFAULT TRUE",
+    "UPDATE platrixa_async_jobs SET capacity_held = FALSE "
+    "WHERE capacity_held = TRUE AND status IN ('COMPLETED', 'FAILED')",
+    "CREATE INDEX IF NOT EXISTS idx_async_jobs_capacity_held ON "
+    "platrixa_async_jobs (capacity_held, tenant_id) WHERE capacity_held",
+]
+
 def async_configured() -> bool:
     """Async documents require the durable store (the metering store)."""
     from backend.auth.gate import METERING_ENV_VAR
@@ -562,12 +669,24 @@ def _session_factory():
             else url
         )
         try:
+            from backend.auth.schema_gate import lock_schema_bootstrap
+
             engine = create_engine(ddl_url, future=True)
             with engine.begin() as conn:
+                # Serialize bootstrap across processes: the DDL is idempotent
+                # but takes real table locks, and concurrent bootstraps on a
+                # cold store can deadlock with each other.
+                lock_schema_bootstrap(conn)
                 conn.execute(text(_DDL))
+                for stmt in _MIGRATION_VISITOR_SCOPE:
+                    conn.execute(text(stmt))
                 for stmt in _MIGRATION_5K:
                     conn.execute(text(stmt))
                 for stmt in _MIGRATION_INFERENCE:
+                    conn.execute(text(stmt))
+                for stmt in _MIGRATION_QUEUE_CAPACITY:
+                    conn.execute(text(stmt))
+                for stmt in _MIGRATION_BATCH:
                     conn.execute(text(stmt))
                 _ensure_result_uniqueness(conn)
         except Exception as exc:
@@ -868,6 +987,10 @@ class JobRecord:
     # after claiming).
     kind: str = JOB_KIND_DOCUMENT
     request_json: Optional[str] = None
+    # Multi-transaction batch shape. Defaults keep every pre-batch
+    # construction site and fixture a single-transaction job.
+    batch_mode: str = "single"
+    transaction_count: int = 1
 
 
 # Phase 5K job state machine. QUEUED/PROCESSING/COMPLETED/FAILED are the
@@ -966,6 +1089,8 @@ def _row_to_record(row: Any) -> JobRecord:
         next_attempt_at=_get("next_attempt_at"),
         kind=str(_get("kind") or JOB_KIND_DOCUMENT),
         request_json=_get("request_json"),
+        batch_mode=str(_get("batch_mode") or "single"),
+        transaction_count=int(_get("transaction_count") or 1),
     )
 
 
@@ -981,7 +1106,7 @@ _JOB_COLUMNS = (
     "job_id, tenant_id, result_id, status, http_status, result_json, "
     "error_json, retryable, request_id, created_at, updated_at, "
     "lease_owner, lease_expires_at, lease_generation, attempt_count, "
-    "max_attempts, next_attempt_at, kind"
+    "max_attempts, next_attempt_at, kind, batch_mode, transaction_count"
 )
 
 
@@ -992,6 +1117,7 @@ def create_job(
     request_id: Optional[str] = None,
     kind: str = JOB_KIND_DOCUMENT,
     visitor_id: Optional[str] = None,
+    batch: Optional[Dict[str, Any]] = None,
 ) -> JobRecord:
     """Insert one QUEUED job. Raises AsyncStoreUnavailableError if down.
 
@@ -1000,11 +1126,47 @@ def create_job(
     outbound inference bridge passes ``kind=JOB_KIND_INFERENCE``. An unknown
     kind is rejected here (fail closed) rather than creating a row no worker
     would ever claim.
+
+    ``batch`` (optional) makes this ONE job carry a bounded list of accounting
+    transactions::
+
+        {"mode": "independent"|"ordered",
+         "transactions": [{"transaction_id": str, "input": str}, ...]}
+
+    The job row and EVERY transaction row are inserted in the SAME
+    transaction as the capacity admission, so a job can never exist without
+    its transactions and a rejected admission leaves neither behind. Without
+    ``batch`` this function behaves exactly as before (one transaction,
+    ``raw_input``).
     """
     from sqlalchemy import text
 
     if kind not in JOB_KINDS:
         raise ValueError(f"unknown job kind: {kind!r}")
+
+    batch_mode = "single"
+    transactions: list = []
+    if batch is not None:
+        batch_mode = str(batch.get("mode") or "").strip().lower()
+        if batch_mode not in ("independent", "ordered"):
+            raise ValueError(f"unknown batch mode: {batch_mode!r}")
+        raw_transactions = batch.get("transactions")
+        if not isinstance(raw_transactions, list) or not raw_transactions:
+            raise ValueError("batch requires a non-empty transaction list")
+        seen: set = set()
+        for index, item in enumerate(raw_transactions):
+            if not isinstance(item, dict):
+                raise ValueError("batch transaction must be an object")
+            tx_id = item.get("transaction_id")
+            tx_input = item.get("input")
+            if not isinstance(tx_id, str) or not tx_id:
+                raise ValueError("batch transaction requires a transaction_id")
+            if tx_id in seen:
+                raise ValueError("duplicate transaction_id in batch")
+            if not isinstance(tx_input, str) or not tx_input:
+                raise ValueError("batch transaction requires an input")
+            seen.add(tx_id)
+            transactions.append((index, tx_id, tx_input))
 
     job_id = new_job_id()
     result_id = new_result_id()
@@ -1012,15 +1174,23 @@ def create_job(
     # proxy) owns the row; every other caller is a developer/legacy client.
     owner_visitor = visitor_id if visitor_id is not None else current_visitor_scope()
     owner_type = "website_visitor" if owner_visitor else "developer_client"
+    # ---- ATOMIC ADMISSION + PERSIST (Phase 1B durable capacity) -----------
+    # One transaction: take the cluster-wide advisory admission lock, count
+    # durable pending capacity, and insert the QUEUED job with its slot held.
+    # Either both the reservation and the row commit, or neither does — so a
+    # rejected admission leaves no orphaned job and no held capacity, and two
+    # concurrent admissions cannot both consume the same remaining slot.
     try:
         SessionLocal = _session_factory()
         with SessionLocal() as session:
             with session.begin():
+                queue_capacity.acquire_admission_lock(session)
+                queue_capacity.check_admission(session, tenant_id)
                 session.execute(
                     text(
                         "INSERT INTO platrixa_async_jobs "
-                        "(job_id, tenant_id, result_id, request_hash, status, kind, request_json, request_id, created_at, updated_at, visitor_id, owner_type) "
-                        "VALUES (:j, :t, :r, :rh, 'QUEUED', :k, :req, :rid, now(), now(), :v, :o)"
+                        "(job_id, tenant_id, result_id, request_hash, status, kind, request_json, request_id, created_at, updated_at, visitor_id, owner_type, capacity_held, batch_mode, transaction_count) "
+                        "VALUES (:j, :t, :r, :rh, 'QUEUED', :k, :req, :rid, now(), now(), :v, :o, TRUE, :bm, :tc)"
                     ),
                     {
                         "j": job_id,
@@ -1032,8 +1202,24 @@ def create_job(
                         "rid": request_id,
                         "v": owner_visitor,
                         "o": owner_type,
+                        "bm": batch_mode,
+                        "tc": len(transactions) if transactions else 1,
                     },
                 )
+                for index, tx_id, tx_input in transactions:
+                    session.execute(
+                        text(
+                            "INSERT INTO platrixa_batch_transactions "
+                            "(job_id, tenant_id, batch_index, transaction_id, status, created_at, updated_at) "
+                            "VALUES (:j, :t, :i, :tx, 'PENDING', now(), now())"
+                        ),
+                        {"j": job_id, "t": tenant_id, "i": index, "tx": tx_id},
+                    )
+    except queue_capacity.QueueCapacityExceeded:
+        # A capacity rejection is a first-class admission outcome, not a store
+        # failure: propagate it unchanged so the route can answer 503 with the
+        # precise QUEUE_FULL code.
+        raise
     except AsyncStoreUnavailableError:
         raise
     except Exception as exc:
@@ -1045,12 +1231,13 @@ def create_job(
 def get_job(tenant_id: str, job_id: str, visitor_id: Optional[str] = None) -> Optional[JobRecord]:
     """Tenant-scoped job read with visitor ownership enforcement.
 
-    Website visitors require ALL THREE conditions:
-      tenant_id = authenticated_website_tenant
-      owner_type = 'website_visitor'
-      visitor_id = authenticated_visitor_id
+    Tenant scoping is ALWAYS enforced. Visitor scoping narrows a
+    visitor-scoped caller to its own visitor rows plus the tenant's
+    non-visitor rows; it never crosses a tenant and never crosses visitors.
 
-    Developer and legacy jobs are excluded by these predicates.
+    A caller with no visitor scope (a developer/owner credential) reads every
+    row of its own tenant, which is what makes a job retrievable after the
+    website edge re-mints a visitor identity.
     """
     if visitor_id is None:
         visitor_id = current_visitor_scope()
@@ -1067,15 +1254,27 @@ def get_job(tenant_id: str, job_id: str, visitor_id: Optional[str] = None) -> Op
             conditions = ["tenant_id = :t AND job_id = :j"]
             params: dict[str, str] = {"t": tenant_id, "j": job_id}
 
-            # Website visitor ownership enforcement
+            # Ownership enforcement (A1 fix — see below).
+            #
+            # A VISITOR-scoped read may see its own visitor rows AND the
+            # tenant's non-visitor rows (a job the same tenant created through
+            # the API). It must never see another visitor's row.
+            #
+            # A TENANT-credential read (no visitor scope) is the tenant's own
+            # authority and sees every row of that tenant — never another
+            # tenant's, which `tenant_id = :t` still enforces.
+            #
+            # THE DEFECT THIS FIXES: the predicate used to require
+            # `owner_type = 'website_visitor'` for ANY visitor-scoped read. A
+            # job created through the API (owner_type='developer_client',
+            # visitor_id NULL) therefore became invisible — a 404 — to the very
+            # tenant that had just been charged a 202, as soon as it was read
+            # through the website surface (which binds a visitor scope on every
+            # request). Same tenant, same key, job invisible: the reported
+            # "202 then 404".
             if visitor_id is not None:
-                conditions.append("owner_type = 'website_visitor'")
-                conditions.append("visitor_id = :v")
+                conditions.append("(owner_type <> 'website_visitor' OR visitor_id = :v)")
                 params["v"] = visitor_id
-            else:
-                # When visitor_id is None (e.g. developer API client),
-                # only enforce tenant scoping (no visitor filter)
-                pass
 
             query = "SELECT " + _JOB_COLUMNS + " FROM platrixa_async_jobs WHERE " + " AND ".join(conditions)
             row = session.execute(text(query), params).mappings().first()
@@ -1090,12 +1289,13 @@ def get_job(tenant_id: str, job_id: str, visitor_id: Optional[str] = None) -> Op
 def get_result_record(tenant_id: str, result_id: str, visitor_id: Optional[str] = None) -> Optional[JobRecord]:
     """Tenant-scoped result lookup with visitor ownership enforcement.
 
-    Website visitors require ALL THREE conditions:
-      tenant_id = authenticated_website_tenant
-      owner_type = 'website_visitor'
-      visitor_id = authenticated_visitor_id
+    Tenant scoping is ALWAYS enforced. Visitor scoping narrows a
+    visitor-scoped caller to its own visitor rows plus the tenant's
+    non-visitor rows; it never crosses a tenant and never crosses visitors.
 
-    Developer and legacy jobs are excluded by these predicates.
+    A caller with no visitor scope (a developer/owner credential) reads every
+    row of its own tenant, which is what makes a job retrievable after the
+    website edge re-mints a visitor identity.
     """
     if visitor_id is None:
         visitor_id = current_visitor_scope()
@@ -1112,15 +1312,27 @@ def get_result_record(tenant_id: str, result_id: str, visitor_id: Optional[str] 
             conditions = ["tenant_id = :t AND result_id = :r"]
             params: dict[str, str] = {"t": tenant_id, "r": result_id}
 
-            # Website visitor ownership enforcement
+            # Ownership enforcement (A1 fix — see below).
+            #
+            # A VISITOR-scoped read may see its own visitor rows AND the
+            # tenant's non-visitor rows (a job the same tenant created through
+            # the API). It must never see another visitor's row.
+            #
+            # A TENANT-credential read (no visitor scope) is the tenant's own
+            # authority and sees every row of that tenant — never another
+            # tenant's, which `tenant_id = :t` still enforces.
+            #
+            # THE DEFECT THIS FIXES: the predicate used to require
+            # `owner_type = 'website_visitor'` for ANY visitor-scoped read. A
+            # job created through the API (owner_type='developer_client',
+            # visitor_id NULL) therefore became invisible — a 404 — to the very
+            # tenant that had just been charged a 202, as soon as it was read
+            # through the website surface (which binds a visitor scope on every
+            # request). Same tenant, same key, job invisible: the reported
+            # "202 then 404".
             if visitor_id is not None:
-                conditions.append("owner_type = 'website_visitor'")
-                conditions.append("visitor_id = :v")
+                conditions.append("(owner_type <> 'website_visitor' OR visitor_id = :v)")
                 params["v"] = visitor_id
-            else:
-                # When visitor_id is None (e.g. developer API client),
-                # only enforce tenant scoping (no visitor filter)
-                pass
 
             query = "SELECT " + _JOB_COLUMNS + " FROM platrixa_async_jobs WHERE " + " AND ".join(conditions)
             row = session.execute(text(query), params).mappings().first()
@@ -1141,7 +1353,8 @@ def get_job_request_json(
     ``request_json`` into ``_JOB_COLUMNS``: a document job's payload can be
     ~16 MiB of base64, and every status read must not have to carry it.
 
-    Website visitors are restricted to their own ``website_visitor`` rows.
+    Visitor-scoped callers are restricted to their own ``website_visitor``
+    rows plus the tenant's non-visitor rows (same rule as :func:`get_job`).
     """
     if visitor_id is None:
         visitor_id = current_visitor_scope()
@@ -1160,7 +1373,10 @@ def get_job_request_json(
                     "SELECT request_json FROM platrixa_async_jobs "
                     "WHERE tenant_id = :t AND job_id = :j"
                     + (
-                        " AND owner_type = 'website_visitor' AND visitor_id = :v"
+                        # Same ownership rule as get_job/get_result_record:
+                        # the visitor's own rows plus the tenant's non-visitor
+                        # rows, never another visitor's job.
+                        " AND (owner_type <> 'website_visitor' OR visitor_id = :v)"
                         if visitor_id is not None
                         else ""
                     )
@@ -1261,12 +1477,16 @@ def claim_next_job(
                         ") RETURNING j.job_id, j.tenant_id, j.result_id, j.status, j.http_status, "
                         "j.result_json, j.error_json, j.retryable, j.request_id, j.created_at, "
                         "j.updated_at, j.lease_owner, j.lease_expires_at, j.lease_generation, "
-                        "j.attempt_count, j.max_attempts, j.next_attempt_at, j.kind, j.request_json"
+                        "j.attempt_count, j.max_attempts, j.next_attempt_at, j.kind, j.request_json, "
+                        "j.batch_mode, j.transaction_count"
                     ),
                     params,
                 ).mappings().fetchall()
                 if not rows:
                     return None
+                # No capacity bookkeeping here: the pending slot is held on the
+                # job row itself from INSERT until a TERMINAL state, so a claim
+                # (QUEUED -> PROCESSING) neither adds nor releases capacity.
                 return _row_to_record(rows[0])
     except AsyncStoreUnavailableError:
         raise
@@ -1346,6 +1566,7 @@ def complete_job(
                         "UPDATE platrixa_async_jobs SET status = 'COMPLETED', "
                         "result_json = :res, http_status = :st, request_id = :rid, "
                         "lease_expires_at = NULL, lease_owner = NULL, "
+                        "capacity_held = FALSE, "
                         "next_attempt_at = NULL, updated_at = now() "
                         "WHERE job_id = :j AND status = 'PROCESSING' "
                         "  AND lease_owner = :owner AND lease_generation = :gen "
@@ -1362,6 +1583,10 @@ def complete_job(
                         "async job complete REJECTED (fenced out or lease expired) job=%s",
                         job_id[:14],
                     )
+                # Capacity was released by the same UPDATE that made the job
+                # terminal (capacity_held = FALSE). It is NOT released from a
+                # worker identifier: lease_owner is a WORKER id, not a tenant
+                # id, and the row itself carries the authoritative ownership.
                 return accepted
     except AsyncStoreUnavailableError:
         raise
@@ -1474,6 +1699,8 @@ def fail_job(
                         "UPDATE platrixa_async_jobs SET "
                         "status = CASE WHEN :rt AND attempt_count < max_attempts "
                         "             THEN 'RETRY_WAIT' ELSE 'FAILED' END, "
+                        "capacity_held = CASE WHEN :rt AND attempt_count < max_attempts "
+                        "             THEN capacity_held ELSE FALSE END, "
                         "error_json = :res, http_status = :st, retryable = :rt, "
                         "next_attempt_at = CASE WHEN :rt AND attempt_count < max_attempts "
                         "             THEN now() + make_interval(secs => :delay) "
@@ -1555,6 +1782,7 @@ def fail_exhausted_leases(*, tenant_id: str, kind: str) -> int:
                         "UPDATE platrixa_async_jobs SET "
                         "status = 'FAILED', error_json = :res, http_status = 400, "
                         "retryable = false, next_attempt_at = NULL, "
+                        "capacity_held = FALSE, "
                         "lease_expires_at = NULL, lease_owner = NULL, updated_at = now() "
                         "WHERE tenant_id = :t AND kind = :k AND status = 'PROCESSING' "
                         "  AND attempt_count >= max_attempts "
@@ -1628,6 +1856,66 @@ def release_job(
                         job_id[:14],
                     )
                 return released
+    except AsyncStoreUnavailableError:
+        raise
+    except Exception as exc:
+        logger.warning("async job release failed: %s", type(exc).__name__)
+        raise AsyncStoreUnavailableError("async store unavailable") from exc
+
+
+def release_claim(
+    job_id: str,
+    *,
+    lease_owner: str,
+    lease_generation: int,
+) -> bool:
+    """Hand a claimed job back to the queue WITHOUT spending its attempt budget.
+
+    Why this exists: the device-wide inference slot is a scarce, shared
+    resource. A worker that claimed a job and then could not get the slot must
+    not (a) sit on the lease while it waits, nor (b) burn one of the job's few
+    attempts on a collision another tenant caused. This transition returns the
+    row to ``QUEUED`` and REFUNDS the attempt that the claim consumed, so a
+    busy phone can never fail a valid job.
+
+    It is fully fenced (owner + generation + an unexpired lease, judged by the
+    server's clock) and only applies to a job that is still PROCESSING, so a
+    stale worker cannot requeue work it no longer owns, and a job that already
+    reached a terminal state is untouched.
+    """
+    from sqlalchemy import text
+
+    if not lease_owner or lease_generation is None:
+        logger.warning("release_claim refused: no lease ownership proof (job=%s)", job_id[:14])
+        return False
+    try:
+        SessionLocal = _session_factory()
+        with SessionLocal() as session:
+            with session.begin():
+                result = session.execute(
+                    text(
+                        "UPDATE platrixa_async_jobs SET status = 'QUEUED', "
+                        "lease_owner = NULL, lease_expires_at = NULL, "
+                        "attempt_count = GREATEST(0, attempt_count - 1), "
+                        "next_attempt_at = NULL, updated_at = now() "
+                        "WHERE job_id = :j AND status = 'PROCESSING' "
+                        "  AND lease_owner = :owner AND lease_generation = :gen "
+                        "  AND lease_expires_at IS NOT NULL "
+                        "  AND lease_expires_at > clock_timestamp()"
+                    ),
+                    {
+                        "j": job_id,
+                        "owner": lease_owner,
+                        "gen": int(lease_generation),
+                    },
+                )
+                accepted = (result.rowcount or 0) == 1
+                if not accepted:
+                    logger.info(
+                        "release_claim refused (fenced out or already final) job=%s",
+                        job_id[:14],
+                    )
+                return accepted
     except AsyncStoreUnavailableError:
         raise
     except Exception as exc:

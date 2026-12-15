@@ -11,8 +11,9 @@ import { cn } from "@/lib/utils";
  *   - API key self-service: the backend exposes key VERIFICATION for its
  *     own gate but no issuance/rotation/revocation API, so this section
  *     shows the planned architecture and says so. No fake keys, ever.
- *   - Requests: no request-history endpoint exists, so no history is shown.
- *     The planned table columns are documentation, not data.
+ *   - Requests: a tenant-scoped JOB HISTORY endpoint (GET /v1/jobs) exists
+ *     and is documented here, but this static page has no developer session,
+ *     so it renders no data. The table columns are documentation, not data.
  *   - Documentation (Phase 5D/5E): reflects the REAL contract — the
  *     canonical result envelope, evidence model (never fabricated), the
  *     async document workflow, idempotency, and the best-effort webhook
@@ -72,7 +73,10 @@ const ENDPOINTS: Array<[string, string]> = [
   ["POST /v1/process", "Process one financial narration — the canonical 5D result envelope"],
   ["POST /v1/process/document", "Text, PDF, or image — returns pages, evidence, lineage, timings"],
   ["POST /v1/documents", "Async document submission (202: job_id + result_id; admitted ≠ VERIFIED)"],
+  ["POST /v1/inference-jobs", "Submit one transaction or a bounded batch as an async job (202 admitted ≠ VERIFIED)"],
+  ["GET /v1/jobs", "List your tenant's jobs, newest first — cursor paginated; no payloads"],
   ["GET /v1/jobs/{job_id}", "Poll an async job — completion is NOT VERIFIED; the status tells the truth"],
+  ["GET /v1/usage", "Your quota units and this month's job/transaction counters (separate units)"],
   ["GET /v1/results/{result_id}", "Fetch the finished result — the SAME 5D envelope as /v1/process"],
   ["POST /v1/webhook-endpoints", "Register signed webhook delivery (best-effort, single-attempt)"],
   ["GET /v1/capabilities", "Read-only projection of the live capability registry"],
@@ -86,6 +90,29 @@ const REASON_CODES: Array<[string, string]> = [
   ["GROUNDING_REJECTED", "grounding/evidence gate failed (FAILED)"],
   ["EVIDENCE_RECORDED", "FAILED with reasons recorded in issues / grounding_issues"],
   ["RESULT_PENDING", "outcome unknown — provider unavailable (PROCESSING)"],
+];
+
+const BATCH_SEMANTICS: Array<[string, string]> = [
+  [
+    'mode: "independent"',
+    "Each transaction is processed on its own — one failed transaction never invalidates the others.",
+  ],
+  [
+    'mode: "ordered"',
+    "Transactions run in order. Only a kernel-VERIFIED transaction advances the chain, and the state carried forward is the kernel's own output, never model text.",
+  ],
+  [
+    "BLOCKED_BY_PRIOR_UNVERIFIED_STATE",
+    "An ordered chain halts at the first non-VERIFIED link: every later transaction is BLOCKED explicitly and receives no model time.",
+  ],
+  [
+    "BATCH_BUDGET_EXHAUSTED",
+    "When the per-job device budget runs out, the untouched remainder is DEFERRED — explicit, never silently dropped.",
+  ],
+  [
+    "Aggregate status",
+    "VERIFIED only when every processed transaction is VERIFIED; otherwise the first non-VERIFIED outcome is carried verbatim.",
+  ],
 ];
 
 function CodeBlock({ children }: { children: string }) {
@@ -150,38 +177,60 @@ function OverviewSection() {
 function ApiKeysSection() {
   return (
     <div className="space-y-5">
-      <Card className="border-dashed">
+      <Card>
         <CardContent className="pt-6">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-sm font-semibold">API key self-service</h2>
-            <ComingSoon>NOT YET ENABLED</ComingSoon>
+            <h2 className="text-sm font-semibold">Getting an API key</h2>
+            <ComingSoon>PRIVATE BETA · OPERATOR-ISSUED</ComingSoon>
           </div>
           <p className="mt-2.5 text-sm leading-relaxed text-muted-foreground">
-            The backend currently supports key <em>verification</em> for its own metering gate
-            (requests present <code className="font-mono text-xs">X-Platrixa-API-Key</code>), but it
-            does not yet expose key generation, rotation, or revocation to end users. Platrixa does
-            not fake this: no keys can be created from this page because no issuance API exists.
+            Keys are issued by the Platrixa operator when your tenant is provisioned for the private
+            beta. There is no public sign-up and this page cannot create a key: key management is a
+            management-plane operation that requires the operator&apos;s credential, and that credential
+            never reaches this website or its proxy.
           </p>
           <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-            Keys are provisioned by the operator in the backend configuration. Contact the operator
-            if you need a tenant key for the hosted gate.
+            A new key is generated with a cryptographically secure random source and returned exactly
+            once, to the operator, who hands it to you out of band. Platrixa stores only a SHA-256
+            hash of the key, so it cannot be retrieved again — by you or by the operator. Revocation
+            and rotation are operator actions: revocation stops the key authenticating at commit, and
+            rotation issues a new one-time secret.
           </p>
         </CardContent>
       </Card>
 
       <Card>
         <CardContent className="pt-6">
-          <h2 className="text-sm font-semibold">Planned design</h2>
+          <h2 className="text-sm font-semibold">Where the key may be used</h2>
+          <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
+            Server-side only. Call Platrixa from your own backend and keep the key in an environment
+            variable or a secret manager. If your frontend or mobile app needs Platrixa, proxy the
+            call through your backend.
+          </p>
+          <p className="mt-3 rounded-md border border-border/70 bg-muted/30 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+            This website&apos;s API proxy always authenticates as the website&apos;s own tenant and discards
+            any key supplied by a browser. A key pasted into browser devtools therefore cannot act as
+            your tenant — it is ignored, not honoured. Never ship a key in JavaScript, a mobile app
+            binary, localStorage, a URL query string, or a public repository.
+          </p>
+          <pre className="mt-3 overflow-x-auto rounded-md bg-muted/40 px-3 py-2 font-mono text-[11px]">{`# .env — server side, never committed
+PLATRIXA_API_KEY=plx_test_...`}</pre>
+        </CardContent>
+      </Card>
+
+      <Card className="border-dashed">
+        <CardContent className="pt-6">
+          <h2 className="text-sm font-semibold">What a self-service portal still needs</h2>
           <p className="mt-1.5 text-xs text-muted-foreground">
-            Architecture prepared on this page — it activates only against a real issuance API.
+            Stated plainly so nobody mistakes this page for a working dashboard.
           </p>
           <ol className="mt-3 space-y-2 text-sm text-muted-foreground">
             {[
-              "Create key → name + environment, generated server-side",
-              "Secret shown exactly once, with copy action — never displayed again",
-              "List view: name, masked key, environment, created date, last used, status",
-              "Revoke and rotate actions per key",
-              "Tenant and quota association, mirroring the backend metering gate",
+              "A developer identity with a verified sign-in session (does not exist yet)",
+              "Server-side tenant ownership derived from that identity, never from the request body",
+              "Key creation, masked listing, revocation and rotation scoped to the signed-in tenant",
+              "Usage, quota and recent-job views for that tenant only",
+              "Owner-controlled invitations remain the provisioning path until sign-in is reviewed",
             ].map((item, i) => (
               <li key={i} className="flex gap-2.5">
                 <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border border-border font-mono text-[10px] text-muted-foreground">
@@ -192,8 +241,8 @@ function ApiKeysSection() {
             ))}
           </ol>
           <p className="mt-3 rounded-md border border-border/70 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-            Keys will never be exposed through <code className="font-mono">NEXT_PUBLIC_*</code>, client-side
-            source, browser storage, or logs — they will be created and stored server-side only.
+            Keys are never exposed through <code className="font-mono">NEXT_PUBLIC_*</code>, client-side
+            source, browser storage or logs, and are never returned again after creation.
           </p>
         </CardContent>
       </Card>
@@ -207,25 +256,36 @@ function RequestsSection() {
       <Card className="border-dashed">
         <CardContent className="pt-6">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-sm font-semibold">Request history</h2>
-            <ComingSoon>NO HISTORY ENDPOINT YET</ComingSoon>
+            <h2 className="text-sm font-semibold">Job history</h2>
+            <ComingSoon>AVAILABLE IN YOUR APP · NOT ON THIS PAGE</ComingSoon>
           </div>
           <p className="mt-2.5 text-sm leading-relaxed text-muted-foreground">
-            The backend does not currently expose a request-history API, so this page shows no
-            historical requests — none are invented or cached client-side. Every response does carry
-            a <code className="font-mono text-xs">request_id</code> you can correlate in your own
-            logs.
+            A tenant-scoped job-history API exists:{" "}
+            <code className="font-mono text-xs">GET /v1/jobs</code> returns your jobs newest
+            first with bounded cursor pagination, so your own application can build the history
+            screen below without storing every job id itself. It never returns transaction text or
+            a result payload, and reading it consumes no quota.
+          </p>
+          <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+            This website has no developer sign-in, so it cannot show <em>your</em> jobs and shows no
+            invented data. Owner-only request metadata (key prefixes, latency, reason codes) is a
+            separate management-plane view that a developer key cannot reach.
           </p>
           <div className="mt-4 rounded-lg border border-border/70 bg-muted/30 p-4">
-            <p className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">Planned view</p>
+            <p className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">What GET /v1/jobs gives a history screen</p>
             <div className="mt-2 flex flex-wrap gap-2">
-              {["Request ID", "Time", "Status", "Endpoint", "Latency"].map((col) => (
+              {["Job ID", "Submitted", "Status", "Transactions", "Result available"].map((col) => (
                 <span key={col} className="rounded border border-border bg-card px-2 py-1 font-mono text-[11px] text-muted-foreground">{col}</span>
               ))}
             </div>
+            <p className="mt-2.5 rounded-md border border-border/70 bg-muted/20 px-2.5 py-2 font-mono text-[11px] text-muted-foreground">
+              GET /v1/jobs?limit=20 → jobs[] + next_cursor → repeat with cursor
+            </p>
             <p className="mt-2.5 text-xs text-muted-foreground">
-              Clicking a request will open its metadata, reason codes, response, evidence, and errors
-              once the API exists.
+              Completion is not approval: for a <code className="font-mono">COMPLETED</code> job,
+              fetch <code className="font-mono">result_url</code> for the authoritative{" "}
+              <code className="font-mono">api_status</code>. The list intentionally leaves it null
+              rather than guessing.
             </p>
           </div>
         </CardContent>
@@ -332,6 +392,54 @@ function DocumentationSection() {
               </li>
             ))}
           </ol>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardContent className="pt-6">
+          <h2 className="text-sm font-semibold">Batches — many transactions, one job</h2>
+          <p className="mt-1 mb-3 text-sm leading-relaxed text-muted-foreground">
+            <code className="font-mono text-xs">POST /v1/inference-jobs</code> accepts one
+            transaction (<code className="font-mono text-xs">raw_input</code>) or a bounded batch
+            (<code className="font-mono text-xs">mode</code> plus a list of{" "}
+            <code className="font-mono text-xs">transactions[]</code>). Both answer 202 with a job
+            id — a batch is ONE job carrying N transactions.
+          </p>
+          <dl className="space-y-2">
+            {BATCH_SEMANTICS.map(([term, meaning]) => (
+              <div
+                key={term}
+                className="grid gap-1 rounded-lg border border-border/70 bg-muted/30 px-3 py-2 sm:grid-cols-[240px_1fr] sm:items-baseline"
+              >
+                <dt className="font-mono text-xs font-semibold">{term}</dt>
+                <dd className="text-sm text-muted-foreground">{meaning}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+            Bounds are operator-configured per deployment: 10 transactions per request by default
+            (hard ceiling 50), 256 KiB request body, 20,000 total input characters, and a
+            180-second device budget per job.
+          </p>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardContent className="pt-6">
+          <h2 className="text-sm font-semibold">Metering — jobs and transactions are separate units</h2>
+          <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+            One admitted job consumes one <strong className="text-foreground">job unit</strong>;
+            each admitted accounting transaction consumes one{" "}
+            <strong className="text-foreground">transaction unit</strong>. A 5-transaction batch is
+            therefore 1 job and 5 transactions — never 5 jobs, and never 1 transaction. Units are
+            charged at admission: a transaction that is later BLOCKED, DEFERRED, or FAILED was still
+            admitted and is still counted. Requests rejected before admission (malformed body,
+            duplicate transaction ids, over the batch bound, exhausted quota) charge nothing, and an
+            idempotent replay charges nothing.{" "}
+            <code className="font-mono text-xs">GET /v1/usage</code> reports the credential&apos;s job
+            quota alongside this UTC month&apos;s job and transaction counters, each labelled with its
+            unit and window.
+          </p>
         </CardContent>
       </Card>
 

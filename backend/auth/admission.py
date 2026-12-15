@@ -127,6 +127,32 @@ def _phase15_prefix(provided: str) -> str:
     return (provided or "")[:12] or None
 
 
+def refund_units(
+    provided_key: Optional[str],
+    adm: Optional[AdmissionContext],
+) -> None:
+    """Best-effort refund of the job-quota unit when no job was created.
+
+    Admission reserves BEFORE the durable row exists (so a replay can never
+    double-charge), which means every post-reservation failure owes the unit
+    back: the documented contract is that a refused request charges nothing.
+
+    Only a metered-tenant admission is refunded — a break-glass shared key and
+    the zero-config open mode reserve nothing. A refund failure is logged once
+    and the unit stays charged: the caller has already produced a fail-closed
+    answer and must not turn it into a different error.
+    """
+    if adm is None or getattr(adm, "mode", None) != "metered-tenants":
+        return
+    units = int(getattr(adm, "units_reserved", 0) or 0)
+    if units <= 0:
+        return
+    try:
+        metered_gate.release_units(provided_key, units)
+    except Exception as exc:
+        logger.warning("job quota refund failed: %s", type(exc).__name__)
+
+
 def admit(
     provided_key: Optional[str],
     *,
