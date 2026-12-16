@@ -13,10 +13,10 @@ This router exposes exactly that information, and nothing else:
 
   * pending/processing/retry counts and both configured bounds;
   * ``reconcile()`` divergence classes (read-only — never repairs);
-  * per-worker last activity, DERIVED from lease ownership on PROCESSING
-    rows. Deliberately no new heartbeat table: a lease-derived signal cannot
-    disagree with the lease the server already enforces, and a worker that
-    stops claiming disappears on its own when its lease lapses;
+  * per-worker presence from fresh heartbeats and live leases. A worker with
+    only an expired lease is reported as offline and never counted as
+    available. Heartbeats are recorded by existing claim/lease/result calls
+    and store no credential, job content or transaction text;
   * admission rejections observed by THIS process;
   * the effective per-tenant rate-limit configuration.
 
@@ -47,38 +47,15 @@ API_VERSION = "v1"
 
 
 def _worker_activity() -> List[Dict[str, Any]]:
-    """Lease-derived worker presence: who holds work, and since when.
+    """Worker presence from fresh heartbeats and live leases.
 
-    A worker appears here only while it owns at least one PROCESSING job.
-    ``last_seen`` is the row's ``updated_at``, which every claim, renewal and
-    terminal write touches — so this is the server's own record of the
-    worker's activity, not a client-supplied claim.
+    A worker with only an expired lease is returned with ``online=false`` and
+    ``lease_state="expired"``. It is never counted as available. Heartbeats
+    are recorded by existing claim and lease calls and store no job content.
     """
-    from sqlalchemy import text
-
     from backend.auth import async_jobs
 
-    SessionLocal = async_jobs._session_factory()
-    with SessionLocal() as session:
-        rows = session.execute(
-            text(
-                "SELECT lease_owner AS worker_id, count(*) AS processing, "
-                "       max(updated_at) AS last_seen, "
-                "       min(lease_expires_at) AS next_expiry "
-                "FROM platrixa_async_jobs "
-                "WHERE status = 'PROCESSING' AND lease_owner IS NOT NULL "
-                "GROUP BY lease_owner ORDER BY lease_owner"
-            )
-        ).mappings().all()
-    return [
-        {
-            "worker_id": str(r["worker_id"]),
-            "processing": int(r["processing"]),
-            "last_seen": r["last_seen"].isoformat() if r["last_seen"] else None,
-            "next_lease_expiry": r["next_expiry"].isoformat() if r["next_expiry"] else None,
-        }
-        for r in rows
-    ]
+    return async_jobs.worker_presence()["workers"]
 
 
 @router.get(
@@ -98,9 +75,12 @@ def queue_status(
     _authorize(request)
 
     try:
+        from backend.auth import async_jobs
+
         summary = queue_capacity.pending_summary()
         reconciliation = queue_capacity.reconcile()
-        workers = _worker_activity()
+        presence = async_jobs.worker_presence()
+        workers = presence["workers"]
         rejections = queue_capacity.rejection_snapshot()
     except Exception as exc:
         logger.warning("owner queue status unavailable: %s", type(exc).__name__)
@@ -115,6 +95,16 @@ def queue_status(
             "queue": summary,
             "reconciliation": reconciliation,
             "workers": workers,
+            "worker_availability": {
+                "available": presence["available"],
+                "online_workers": presence["online_workers"],
+                "processing_workers": presence["processing_workers"],
+                "expired_workers": presence["expired_workers"],
+                "stale_workers": presence["stale_workers"],
+                "heartbeat_fresh_seconds": presence["heartbeat_fresh_seconds"],
+                "source": presence["source"],
+                "reason": presence["reason"],
+            },
             "admission": {
                 "rejections": rejections,
                 "scope": "this API process only",

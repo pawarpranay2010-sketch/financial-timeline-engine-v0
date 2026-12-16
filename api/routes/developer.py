@@ -225,6 +225,29 @@ router = APIRouter(tags=["developer"])
 
 API_VERSION = "v1"
 
+# Explicit inference plane selection. "sync" keeps the server-side provider
+# contract unchanged (provider.available must be true). "outbound_worker" says
+# the device worker plane is the selected inference path: the server provider
+# is reported but not required, and a fresh worker heartbeat or live lease is.
+INFERENCE_MODE_ENV = "PLATRIXA_INFERENCE_MODE"
+INFERENCE_MODE_SYNC = "sync"
+INFERENCE_MODE_OUTBOUND_WORKER = "outbound_worker"
+VALID_INFERENCE_MODES = (INFERENCE_MODE_SYNC, INFERENCE_MODE_OUTBOUND_WORKER)
+
+
+def _inference_mode() -> tuple[str, Optional[str], Optional[str]]:
+    """Return (effective_mode, raw_setting, error) from server configuration."""
+    raw = (os.getenv(INFERENCE_MODE_ENV, "") or "").strip().lower()
+    if not raw:
+        return INFERENCE_MODE_SYNC, None, None
+    if raw in VALID_INFERENCE_MODES:
+        return raw, raw, None
+    return raw[:32], raw[:32], (
+        f"invalid {INFERENCE_MODE_ENV}: expected '{INFERENCE_MODE_SYNC}' or "
+        f"'{INFERENCE_MODE_OUTBOUND_WORKER}'"
+    )
+
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
@@ -643,7 +666,10 @@ def ready_v1(request: Request, response: Response) -> DeveloperReadyResponse:
         )
 
     provider_status = client.provider_status()
-    provider_ready = bool(provider_status.get("available") or provider_status.get("loadable"))
+    # A configured URL is not an available provider. available=false must
+    # never be masked by loadable=true in either mode.
+    provider_ready = bool(provider_status.get("available"))
+    mode, requested_mode, mode_error = _inference_mode()
 
     # Phase 5I: readiness covers the ADMISSION stack, not just the model.
     # A deployment is admission-ready when a real credential boundary is
@@ -655,21 +681,99 @@ def ready_v1(request: Request, response: Response) -> DeveloperReadyResponse:
     # as not production-ready. The block contains configuration booleans
     # only — never key material, tokens, or connection strings.
     admission = admission_boundary.readiness_block()["admission"]
-    ready = provider_ready and admission["production_ready"]
+    admission_ready = bool(admission.get("production_ready"))
+
+    database_configured = bool(admission.get("metering_configured"))
+    database_available = bool(admission.get("metering_store_available"))
+    database = {
+        "configured": database_configured,
+        "available": database_available if database_configured else None,
+        "required": True,
+        "reason": (
+            None
+            if (not database_configured or database_available)
+            else "metering store unreachable"
+        ),
+    }
+
+    worker_presence: Dict[str, Any] = {
+        "available": False,
+        "online_workers": 0,
+        "processing_workers": 0,
+        "expired_workers": 0,
+        "stale_workers": 0,
+        "heartbeat_fresh_seconds": None,
+        "source": "heartbeat_or_live_lease",
+        "reason": "database unavailable",
+    }
+    if database_configured and database_available:
+        try:
+            from backend.auth import async_jobs
+
+            presence = async_jobs.worker_presence()
+            worker_presence = {
+                key: presence.get(key)
+                for key in (
+                    "available",
+                    "online_workers",
+                    "processing_workers",
+                    "expired_workers",
+                    "stale_workers",
+                    "heartbeat_fresh_seconds",
+                    "source",
+                    "reason",
+                )
+            }
+        except Exception as exc:  # fail closed, never leak internals
+            logger.warning("worker presence probe failed: %s", type(exc).__name__)
+            worker_presence["available"] = False
+            worker_presence["reason"] = "worker presence store unavailable"
+    elif not admission_boundary.metering_configured():
+        worker_presence["reason"] = "async store not configured"
+
+    if mode == INFERENCE_MODE_OUTBOUND_WORKER:
+        inference_ready = mode_error is None and bool(worker_presence.get("available"))
+        inference_reason = mode_error or (
+            None if inference_ready else str(
+                worker_presence.get("reason") or "no active inference worker"
+            )
+        )
+    else:
+        inference_ready = mode_error is None and provider_ready
+        inference_reason = mode_error or (
+            None if inference_ready else str(
+                provider_status.get("reason") or "provider not available"
+            )
+        )
+
+    inference_block = {
+        "mode": mode,
+        "requested_mode": requested_mode,
+        "available": bool(inference_ready),
+        "reason": inference_reason,
+        "synchronous_provider_required": mode != INFERENCE_MODE_OUTBOUND_WORKER,
+        "outbound_worker_required": mode == INFERENCE_MODE_OUTBOUND_WORKER,
+    }
+
+    ready = admission_ready and bool(inference_ready)
     reason = None
     if not ready:
-        if not provider_ready:
-            reason = str(provider_status.get("reason") or "provider not available")
-        elif admission_boundary.metering_configured():
-            # Only this branch may name the store: it is configured AND its
-            # probe did not pass. P3 — a store this deployment never
-            # configured is never described as unreachable.
-            reason = "metering store unreachable"
-        else:
-            # No store exists to blame: zero-config open mode has no
-            # credential boundary at all. (Phase-15-only is admission-ready
-            # by construction, so it cannot reach this branch.)
-            reason = "admission not configured: no PLATRIXA_DEV_API_KEY and no metering store (zero-config open mode)"
+        if mode_error:
+            reason = mode_error
+        elif not admission_ready:
+            if admission_boundary.metering_configured() or database_configured:
+                # Only this branch may name the store: it is configured AND
+                # its probe did not pass. P3 — a store this deployment never
+                # configured is never described as unreachable.
+                reason = "metering store unreachable"
+            else:
+                reason = "admission not configured: no PLATRIXA_DEV_API_KEY and no metering store (zero-config open mode)"
+        elif not inference_ready:
+            reason = inference_reason or (
+                "no active inference worker"
+                if mode == INFERENCE_MODE_OUTBOUND_WORKER
+                else "provider not available"
+            )
 
     # The status code must agree with the body: a not_ready body on a 200 would
     # let an orchestrator route traffic to a deployment that cannot serve it.
@@ -690,6 +794,10 @@ def ready_v1(request: Request, response: Response) -> DeveloperReadyResponse:
         rule_pack=client.rule_pack_summary(),
         reason=reason,
         admission=admission,
+        api={"available": True, "service": "platrixa-developer-api", "api_version": API_VERSION},
+        database=database,
+        inference=inference_block,
+        worker=worker_presence,
     )
 
 

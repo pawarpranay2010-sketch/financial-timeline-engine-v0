@@ -633,6 +633,50 @@ _MIGRATION_QUEUE_CAPACITY = [
     "platrixa_async_jobs (capacity_held, tenant_id) WHERE capacity_held",
 ]
 
+# Worker presence is an observational heartbeat, separate from job leases.
+# The existing outbound worker already sends X-Platrixa-Worker-Id on every
+# claim/renewal, so recording a heartbeat needs no device change. It stores
+# no credential and no transaction content.
+_MIGRATION_WORKER_HEARTBEATS = [
+    (
+        "CREATE TABLE IF NOT EXISTS platrixa_worker_heartbeats ("
+        " tenant_id VARCHAR(64) NOT NULL,"
+        " worker_id VARCHAR(128) NOT NULL,"
+        " last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),"
+        " PRIMARY KEY (tenant_id, worker_id))"
+    ),
+    "CREATE INDEX IF NOT EXISTS idx_worker_heartbeats_last_seen "
+    "ON platrixa_worker_heartbeats (last_seen_at)",
+]
+
+# Heartbeat freshness: the worker polls NO_WORK every few seconds and renews
+# a processing lease every lease/3 seconds (default 40 s). 90 s tolerates two
+# missed renewals without falsely declaring a busy worker offline.
+WORKER_HEARTBEAT_ENV_VAR = "PLATRIXA_WORKER_HEARTBEAT_SECONDS"
+WORKER_HEARTBEAT_DEFAULT_SECONDS = 90
+
+
+def worker_heartbeat_seconds() -> int:
+    raw = (os.getenv(WORKER_HEARTBEAT_ENV_VAR, "") or "").strip()
+    if not raw:
+        return WORKER_HEARTBEAT_DEFAULT_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(
+            "invalid %s; using the default heartbeat window %ds",
+            WORKER_HEARTBEAT_ENV_VAR, WORKER_HEARTBEAT_DEFAULT_SECONDS,
+        )
+        return WORKER_HEARTBEAT_DEFAULT_SECONDS
+    if value < 10 or value > 3600:
+        logger.warning(
+            "out-of-range %s=%d; using the default heartbeat window %ds",
+            WORKER_HEARTBEAT_ENV_VAR, value, WORKER_HEARTBEAT_DEFAULT_SECONDS,
+        )
+        return WORKER_HEARTBEAT_DEFAULT_SECONDS
+    return value
+
+
 def async_configured() -> bool:
     """Async documents require the durable store (the metering store)."""
     from backend.auth.gate import METERING_ENV_VAR
@@ -682,6 +726,8 @@ def _session_factory():
                     conn.execute(text(stmt))
                 for stmt in _MIGRATION_BATCH:
                     conn.execute(text(stmt))
+                for stmt in _MIGRATION_WORKER_HEARTBEATS:
+                    conn.execute(text(stmt))
                 _ensure_result_uniqueness(conn)
         except Exception as exc:
             raise AsyncStoreUnavailableError("async store unavailable") from exc
@@ -698,6 +744,161 @@ def _session_factory():
 
 
 _schema_ensured: set = set()
+
+
+def record_worker_heartbeat(tenant_id: str, worker_id: str) -> bool:
+    """Record that a worker is alive for this tenant (no job content stored).
+
+    Best-effort observability: a heartbeat failure must never break job
+    claim, lease renewal or result submission. Returns True when written.
+    """
+    tenant_id = (tenant_id or "").strip()
+    worker_id = (worker_id or "").strip()
+    if not tenant_id or not worker_id or len(worker_id) > 128:
+        return False
+    try:
+        from sqlalchemy import text
+
+        SessionLocal = _session_factory()
+        with SessionLocal() as session:
+            session.execute(
+                text(
+                    "INSERT INTO platrixa_worker_heartbeats "
+                    "(tenant_id, worker_id, last_seen_at) VALUES (:t, :w, now()) "
+                    "ON CONFLICT (tenant_id, worker_id) DO UPDATE "
+                    "SET last_seen_at = now()"
+                ),
+                {"t": tenant_id, "w": worker_id},
+            )
+            session.commit()
+        return True
+    except Exception as exc:  # observability must not fail the worker request
+        logger.warning("worker heartbeat not recorded: %s", type(exc).__name__)
+        return False
+
+
+def worker_presence(
+    tenant_id: Optional[str] = None,
+    *,
+    fresh_seconds: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Return worker liveness and lease state without exposing job content.
+
+    Online means either a fresh heartbeat from an existing worker call OR a
+    live (unexpired) lease on a PROCESSING inference job. An expired lease
+    with no fresh heartbeat is listed as offline, never as available.
+    """
+    fresh = int(fresh_seconds or worker_heartbeat_seconds())
+    if not fresh:
+        fresh = worker_heartbeat_seconds()
+    result: Dict[str, Any] = {
+        "available": False,
+        "online_workers": 0,
+        "processing_workers": 0,
+        "expired_workers": 0,
+        "stale_workers": 0,
+        "heartbeat_fresh_seconds": fresh,
+        "source": "heartbeat_or_live_lease",
+        "reason": "no active inference worker",
+        "workers": [],
+    }
+    if not async_configured():
+        result["reason"] = "async store not configured"
+        return result
+    try:
+        from sqlalchemy import text
+
+        SessionLocal = _session_factory()
+        with SessionLocal() as session:
+            params: Dict[str, Any] = {"fresh": fresh}
+            tenant_filter = ""
+            if tenant_id is not None:
+                tenant_filter = " AND tenant_id = :tenant_id"
+                params["tenant_id"] = tenant_id
+            beats = session.execute(
+                text(
+                    "SELECT tenant_id, worker_id, last_seen_at, "
+                    "       (last_seen_at >= now() - make_interval(secs => :fresh)) AS fresh "
+                    "FROM platrixa_worker_heartbeats "
+                    "WHERE true" + tenant_filter
+                ),
+                params,
+            ).mappings().all()
+            leases = session.execute(
+                text(
+                    "SELECT tenant_id, lease_owner AS worker_id, "
+                    "       count(*) FILTER (WHERE lease_expires_at > now()) AS live_processing, "
+                    "       count(*) FILTER (WHERE lease_expires_at <= now() OR lease_expires_at IS NULL) AS expired_processing, "
+                    "       max(updated_at) AS last_seen, "
+                    "       min(lease_expires_at) FILTER (WHERE lease_expires_at > now()) AS next_expiry "
+                    "FROM platrixa_async_jobs "
+                    "WHERE status = 'PROCESSING' AND lease_owner IS NOT NULL "
+                    "  AND kind = 'inference'" + tenant_filter +
+                    " GROUP BY tenant_id, lease_owner"
+                ),
+                params,
+            ).mappings().all()
+    except Exception as exc:
+        logger.warning("worker presence unavailable: %s", type(exc).__name__)
+        result["reason"] = "worker presence store unavailable"
+        return result
+
+    rows: Dict[tuple, Dict[str, Any]] = {}
+    for beat in beats:
+        key = (str(beat["tenant_id"]), str(beat["worker_id"]))
+        rows[key] = {
+            "worker_id": key[1],
+            "online": bool(beat["fresh"]),
+            "processing": 0,
+            "expired_leases": 0,
+            "last_seen": beat["last_seen_at"].isoformat() if beat["last_seen_at"] else None,
+            "next_lease_expiry": None,
+            "lease_state": "none",
+        }
+    for lease in leases:
+        key = (str(lease["tenant_id"]), str(lease["worker_id"]))
+        live = int(lease["live_processing"] or 0)
+        expired = int(lease["expired_processing"] or 0)
+        row = rows.setdefault(
+            key,
+            {
+                "worker_id": key[1],
+                "online": False,
+                "processing": 0,
+                "expired_leases": 0,
+                "last_seen": None,
+                "next_lease_expiry": None,
+                "lease_state": "none",
+            },
+        )
+        row["processing"] = live
+        row["expired_leases"] = expired
+        row["next_lease_expiry"] = (
+            lease["next_expiry"].isoformat() if lease["next_expiry"] else None
+        )
+        lease_seen = lease["last_seen"].isoformat() if lease["last_seen"] else None
+        if lease_seen and (not row["last_seen"] or lease_seen > row["last_seen"]):
+            row["last_seen"] = lease_seen
+        # A live lease proves an active worker even before the first heartbeat.
+        row["online"] = bool(row["online"] or live > 0)
+        row["lease_state"] = "live" if live > 0 else ("expired" if expired > 0 else "none")
+
+    workers = sorted(rows.values(), key=lambda r: r["worker_id"])
+    online = sum(1 for w in workers if w["online"])
+    processing = sum(1 for w in workers if w["processing"] > 0)
+    expired_workers = sum(1 for w in workers if w["expired_leases"] > 0)
+    result.update(
+        {
+            "available": online > 0,
+            "online_workers": online,
+            "processing_workers": processing,
+            "expired_workers": expired_workers,
+            "stale_workers": len(workers) - online,
+            "reason": None if online > 0 else "no active inference worker",
+            "workers": workers,
+        }
+    )
+    return result
 
 
 # ---------------------------------------------------------------------------

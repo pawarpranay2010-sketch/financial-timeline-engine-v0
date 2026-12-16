@@ -525,6 +525,10 @@ class DeveloperReadyResponse(BaseModel):
     rule_pack: Optional[Dict[str, Any]] = None
     reason: Optional[str] = None
     admission: Optional[Dict[str, Any]] = None
+    api: Optional[Dict[str, Any]] = None
+    database: Optional[Dict[str, Any]] = None
+    inference: Optional[Dict[str, Any]] = None
+    worker: Optional[Dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------------------

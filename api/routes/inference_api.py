@@ -177,6 +177,29 @@ def _sanitize_worker_id(value: Any) -> Optional[str]:
     return None
 
 
+def _record_worker_presence(
+    request: Request, tenant: Optional[str], fallback_owner: Optional[str] = None
+) -> None:
+    """Record a fresh worker heartbeat for this authenticated worker call.
+
+    Uses the existing tenant-key authentication and the optional existing
+    X-Platrixa-Worker-Id header. When the header is absent, a validated lease
+    owner is used. The heartbeat is observational only and must never break a
+    worker request. No credential or job content is stored.
+    """
+    if not tenant:
+        return
+    worker_id = _sanitize_worker_id(request.headers.get(WORKER_ID_HEADER, ""))
+    if worker_id is None and fallback_owner:
+        worker_id = _sanitize_worker_id(fallback_owner)
+    if worker_id is None:
+        return
+    try:
+        async_jobs.record_worker_heartbeat(tenant, worker_id)
+    except Exception as exc:  # defensive: observability must not fail the call
+        logger.warning("worker heartbeat skipped: %s", type(exc).__name__)
+
+
 def _claim_owner(request: Request) -> str:
     """The lease owner for a NEW claim.
 
@@ -610,6 +633,10 @@ async def claim_inference_job(request: Request) -> JSONResponse:
     if limited is not None:
         return limited
 
+    # A polling worker is alive even when the queue is empty. Record presence
+    # before the claim so NO_WORK still counts as a fresh heartbeat.
+    _record_worker_presence(request, tenant)
+
     owner = _claim_owner(request)
     # Opportunistic sweep: a job whose retry budget is spent and whose lease has
     # lapsed can never be claimed again, so without this it would sit in
@@ -844,6 +871,8 @@ async def renew_inference_lease(job_id: str, request: Request) -> JSONResponse:
             )
         return _error_response(409, "LEASE_LOST", "the lease is no longer held at that owner/generation", request_id=None)
 
+    _record_worker_presence(request, tenant, owner)
+
     return JSONResponse(
         status_code=200,
         content={
@@ -974,6 +1003,8 @@ async def submit_inference_result(job_id: str, request: Request) -> JSONResponse
     tenant = _resolve_idempotency_tenant(request)
     if tenant is None:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
+
+    _record_worker_presence(request, tenant, owner)
 
     try:
         record = async_jobs.get_job(tenant, job_id)
@@ -1285,6 +1316,8 @@ async def report_inference_failure(job_id: str, request: Request) -> JSONRespons
     if tenant is None:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
 
+    _record_worker_presence(request, tenant, owner)
+
     try:
         record = async_jobs.get_job(tenant, job_id)
     except async_jobs.AsyncStoreUnavailableError:
@@ -1428,6 +1461,8 @@ async def release_inference_claim(job_id: str, request: Request) -> JSONResponse
     tenant = _resolve_idempotency_tenant(request)
     if tenant is None:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
+
+    _record_worker_presence(request, tenant, owner)
 
     try:
         record = async_jobs.get_job(tenant, job_id)
