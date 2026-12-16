@@ -49,7 +49,7 @@ import os
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from backend.auth import queue_capacity
 
@@ -649,6 +649,37 @@ _MIGRATION_WORKER_HEARTBEATS = [
     "ON platrixa_worker_heartbeats (last_seen_at)",
 ]
 
+# Multi-tenant shared-runner observability. Two additions, both additive:
+#   * inference_latency_ms on the job row, recorded when the worker supplies
+#     the measured model duration on a result submission (nullable: legacy
+#     workers simply do not send it);
+#   * a per-worker runtime status row that separates heartbeat liveness from
+#     model availability and verified inference execution. No tenant input,
+#     credential, or transaction text is stored here.
+_MIGRATION_WORKER_RUNTIME = [
+    "ALTER TABLE platrixa_async_jobs ADD COLUMN IF NOT EXISTS "
+    "inference_latency_ms INTEGER",
+    (
+        "CREATE TABLE IF NOT EXISTS platrixa_worker_runtime_status ("
+        " worker_id VARCHAR(128) PRIMARY KEY,"
+        " credential_id VARCHAR(64) NULL,"
+        " auth_mode VARCHAR(32) NOT NULL DEFAULT 'unknown',"
+        " tenant_scopes TEXT NOT NULL DEFAULT '',"
+        " state VARCHAR(48) NOT NULL DEFAULT '',"
+        " model_ready BOOLEAN NULL,"
+        " model_reason VARCHAR(200) NULL,"
+        " model_ids TEXT NULL,"
+        " inference_state VARCHAR(24) NOT NULL DEFAULT 'unknown',"
+        " last_inference_ok BOOLEAN NULL,"
+        " last_inference_at TIMESTAMPTZ NULL,"
+        " last_latency_ms INTEGER NULL,"
+        " last_error_code VARCHAR(64) NULL,"
+        " last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+    ),
+    "CREATE INDEX IF NOT EXISTS idx_worker_runtime_last_seen "
+    "ON platrixa_worker_runtime_status (last_seen_at)",
+]
+
 # Heartbeat freshness: the worker polls NO_WORK every few seconds and renews
 # a processing lease every lease/3 seconds (default 40 s). 90 s tolerates two
 # missed renewals without falsely declaring a busy worker offline.
@@ -727,6 +758,8 @@ def _session_factory():
                 for stmt in _MIGRATION_BATCH:
                     conn.execute(text(stmt))
                 for stmt in _MIGRATION_WORKER_HEARTBEATS:
+                    conn.execute(text(stmt))
+                for stmt in _MIGRATION_WORKER_RUNTIME:
                     conn.execute(text(stmt))
                 _ensure_result_uniqueness(conn)
         except Exception as exc:
@@ -899,6 +932,318 @@ def worker_presence(
         }
     )
     return result
+
+
+# ---------------------------------------------------------------------------
+# Shared-runner runtime status and operational metrics
+# ---------------------------------------------------------------------------
+
+WORKER_RUNTIME_STATES = {
+    "STARTING",
+    "READY",
+    "WAITING_FOR_MODEL",
+    "PROCESSING",
+    "REPORTING",
+    "BACKING_OFF",
+    "FAILED",
+    "STOPPED",
+}
+
+
+def _bounded_status_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def record_worker_status(
+    *,
+    worker_id: str,
+    credential_id: Optional[str],
+    auth_mode: str,
+    tenant_scopes: Sequence[str],
+    state: str,
+    model_ready: Optional[bool],
+    model_reason: str = "",
+    model_ids: Sequence[str] = (),
+    inference_state: str = "unknown",
+    last_inference_ok: Optional[bool] = None,
+    last_latency_ms: Optional[int] = None,
+    last_error_code: Optional[str] = None,
+    inference_performed: bool = False,
+    reset_inference: bool = False,
+) -> Dict[str, Any]:
+    """Upsert one worker's operational status. No secrets or input text.
+
+    A status post is a heartbeat, but it deliberately carries separate model
+    and inference evidence so readiness never treats a heartbeat alone as
+    proof that inference works.
+    """
+    worker_id = (worker_id or "").strip()
+    if not worker_id or len(worker_id) > 128:
+        raise ValueError("invalid worker_id")
+    scopes = sorted({str(s).strip() for s in tenant_scopes if str(s).strip()})
+    if len(scopes) > 100:
+        raise ValueError("too many tenant scopes")
+    state_value = str(state or "").strip().upper()
+    if state_value not in WORKER_RUNTIME_STATES:
+        state_value = "STARTING"
+    inference_value = str(inference_state or "unknown").strip().lower()
+    if inference_value not in ("unknown", "verified", "unavailable"):
+        inference_value = "unknown"
+    latency = None
+    if isinstance(last_latency_ms, int) and not isinstance(last_latency_ms, bool) and last_latency_ms >= 0:
+        latency = min(last_latency_ms, 86_400_000)
+    model_list = sorted({str(m).strip() for m in (model_ids or ()) if str(m).strip()})[:20]
+
+    from sqlalchemy import text
+
+    SessionLocal = _session_factory()
+    with SessionLocal() as session:
+        with session.begin():
+            row = session.execute(
+                text(
+                    "INSERT INTO platrixa_worker_runtime_status "
+                    "(worker_id, credential_id, auth_mode, tenant_scopes, state, "
+                    " model_ready, model_reason, model_ids, inference_state, "
+                    " last_inference_ok, last_inference_at, last_latency_ms, "
+                    " last_error_code, last_seen_at) "
+                    "VALUES (:w, :c, :am, :sc, :st, :mr, :reason, :ids, :ist, :ok, "
+                    "        CASE WHEN :perf THEN now() ELSE NULL END, :lat, :err, now()) "
+                    "ON CONFLICT (worker_id) DO UPDATE SET "
+                    " credential_id = EXCLUDED.credential_id, "
+                    " auth_mode = EXCLUDED.auth_mode, "
+                    " tenant_scopes = EXCLUDED.tenant_scopes, "
+                    " state = EXCLUDED.state, "
+                    " model_ready = EXCLUDED.model_ready, "
+                    " model_reason = EXCLUDED.model_reason, "
+                    " model_ids = EXCLUDED.model_ids, "
+                    " inference_state = EXCLUDED.inference_state, "
+                    " last_inference_ok = EXCLUDED.last_inference_ok, "
+                    " last_inference_at = CASE "
+                    "   WHEN :perf THEN now() "
+                    "   WHEN :reset THEN NULL "
+                    "   ELSE platrixa_worker_runtime_status.last_inference_at END, "
+                    " last_latency_ms = EXCLUDED.last_latency_ms, "
+                    " last_error_code = EXCLUDED.last_error_code, "
+                    " last_seen_at = now() "
+                    "RETURNING last_seen_at"
+                ),
+                {
+                    "w": worker_id,
+                    "c": (credential_id or None),
+                    "am": _bounded_status_text(auth_mode, 32) or "unknown",
+                    "sc": ",".join(scopes),
+                    "st": state_value,
+                    "mr": model_ready,
+                    "reason": _bounded_status_text(model_reason, 200),
+                    "ids": ",".join(model_list),
+                    "ist": inference_value,
+                    "ok": last_inference_ok,
+                    "perf": bool(inference_performed),
+                    "reset": bool(reset_inference),
+                    "lat": latency,
+                    "err": (_bounded_status_text(last_error_code, 64).upper() or None),
+                },
+            ).mappings().first()
+    return {"worker_id": worker_id, "last_seen_at": row["last_seen_at"].isoformat() if row else None}
+
+
+def worker_status_snapshot(*, fresh_seconds: Optional[int] = None) -> Dict[str, Any]:
+    """Worker runtime status with explicit model and inference evidence.
+
+    A fresh heartbeat marks the worker online. It does NOT mark inference
+    functional. Inference is verified only when a fresh worker reports a
+    successful inference after its last start.
+    """
+    fresh = int(fresh_seconds or worker_heartbeat_seconds())
+    result: Dict[str, Any] = {
+        "available": False,
+        "fresh_seconds": fresh,
+        "workers": [],
+        "worker_available": False,
+        "model_available": False,
+        "inference_functional": False,
+        "inference_evidence": "unknown",
+    }
+    if not async_configured():
+        return result
+    from sqlalchemy import text
+
+    try:
+        SessionLocal = _session_factory()
+        with SessionLocal() as session:
+            rows = session.execute(
+                text(
+                    "SELECT worker_id, credential_id, auth_mode, tenant_scopes, state, "
+                    " model_ready, model_reason, model_ids, inference_state, "
+                    " last_inference_ok, last_inference_at, last_latency_ms, "
+                    " last_error_code, last_seen_at, "
+                    " (last_seen_at >= now() - make_interval(secs => :fresh)) AS fresh, "
+                    " (last_inference_at IS NOT NULL AND "
+                    "  last_inference_at >= now() - make_interval(secs => :fresh)) AS inference_fresh "
+                    "FROM platrixa_worker_runtime_status "
+                    "ORDER BY worker_id"
+                ),
+                {"fresh": fresh},
+            ).mappings().all()
+    except Exception as exc:
+        logger.warning("worker status snapshot unavailable: %s", type(exc).__name__)
+        return result
+
+    workers: List[Dict[str, Any]] = []
+    for r in rows:
+        fresh_row = bool(r["fresh"])
+        scopes = [s for s in str(r["tenant_scopes"] or "").split(",") if s]
+        workers.append(
+            {
+                "worker_id": str(r["worker_id"]),
+                "credential_id": r["credential_id"],
+                "auth_mode": str(r["auth_mode"] or "unknown"),
+                "tenant_scopes": scopes,
+                "state": str(r["state"] or ""),
+                "online": fresh_row,
+                "model_ready": bool(r["model_ready"]) if fresh_row and r["model_ready"] is not None else None,
+                "model_reason": r["model_reason"],
+                "model_ids": [m for m in str(r["model_ids"] or "").split(",") if m],
+                "inference_state": (
+                    str(r["inference_state"]) if fresh_row else "unknown"
+                ),
+                "last_inference_ok": bool(r["last_inference_ok"]) if fresh_row and r["last_inference_ok"] is not None else None,
+                "last_inference_at": r["last_inference_at"].isoformat() if r["last_inference_at"] else None,
+                "last_latency_ms": int(r["last_latency_ms"]) if r["last_latency_ms"] is not None else None,
+                "last_error_code": r["last_error_code"],
+                "last_seen_at": r["last_seen_at"].isoformat() if r["last_seen_at"] else None,
+            }
+        )
+    fresh_rows = [w for w in workers if w["online"]]
+    model_ok = any(w["model_ready"] is True for w in fresh_rows)
+    inference_ok = any(
+        w["last_inference_ok"] is True and bool(r["inference_fresh"])
+        for w, r in zip(workers, rows)
+        if w["online"]
+    )
+    result.update(
+        {
+            "available": bool(fresh_rows),
+            "workers": workers,
+            "worker_available": bool(fresh_rows),
+            "model_available": bool(model_ok),
+            "inference_functional": bool(inference_ok),
+            "inference_evidence": (
+                "verified" if inference_ok else ("unknown" if fresh_rows else "unknown")
+            ),
+        }
+    )
+    return result
+
+
+def operational_metrics() -> Dict[str, Any]:
+    """Owner-only queue, lease, retry, failure and latency metrics.
+
+    Returns aggregates only. No raw input, result payload, credential, or
+    worker secret is included. Per-tenant rows are for the owner plane only.
+    """
+    from sqlalchemy import text
+
+    if not async_configured():
+        raise AsyncStoreUnavailableError("async store not configured")
+    try:
+        SessionLocal = _session_factory()
+        with SessionLocal() as session:
+            rows = session.execute(
+                text(
+                    "SELECT tenant_id, "
+                    " count(*) FILTER (WHERE status = 'QUEUED') AS queued, "
+                    " count(*) FILTER (WHERE status = 'PROCESSING') AS processing, "
+                    " count(*) FILTER (WHERE status = 'PROCESSING' AND lease_expires_at > now()) AS active_leases, "
+                    " count(*) FILTER (WHERE status = 'PROCESSING' AND (lease_expires_at IS NULL OR lease_expires_at <= now())) AS expired_leases, "
+                    " count(*) FILTER (WHERE status = 'RETRY_WAIT') AS retry_wait, "
+                    " count(*) FILTER (WHERE status = 'COMPLETED') AS completed, "
+                    " count(*) FILTER (WHERE status = 'FAILED') AS failed, "
+                    " count(*) FILTER (WHERE attempt_count > 1) AS retried_jobs, "
+                    " COALESCE(sum(GREATEST(attempt_count - 1, 0)), 0) AS extra_attempts, "
+                    " count(*) FILTER (WHERE inference_latency_ms IS NOT NULL) AS latency_samples, "
+                    " avg(inference_latency_ms) FILTER (WHERE inference_latency_ms IS NOT NULL) AS avg_inference_latency_ms, "
+                    " EXTRACT(EPOCH FROM (now() - min(created_at) FILTER (WHERE status IN ('QUEUED', 'RETRY_WAIT')))) AS oldest_waiting_age_seconds "
+                    "FROM platrixa_async_jobs GROUP BY tenant_id ORDER BY tenant_id"
+                )
+            ).mappings().all()
+    except AsyncStoreUnavailableError:
+        raise
+    except Exception as exc:
+        logger.warning("operational metrics unavailable: %s", type(exc).__name__)
+        raise AsyncStoreUnavailableError("async store unavailable") from exc
+
+    tenants: List[Dict[str, Any]] = []
+    totals = {
+        "queued": 0,
+        "processing": 0,
+        "active_leases": 0,
+        "expired_leases": 0,
+        "retry_wait": 0,
+        "completed": 0,
+        "failed": 0,
+        "retried_jobs": 0,
+        "extra_attempts": 0,
+        "latency_samples": 0,
+        "pending": 0,
+        "avg_inference_latency_ms": None,
+        "oldest_waiting_age_seconds": None,
+    }
+    latency_weighted = 0.0
+    for r in rows:
+        queued = int(r["queued"] or 0)
+        processing = int(r["processing"] or 0)
+        retry_wait = int(r["retry_wait"] or 0)
+        samples = int(r["latency_samples"] or 0)
+        avg = float(r["avg_inference_latency_ms"]) if r["avg_inference_latency_ms"] is not None else None
+        age = float(r["oldest_waiting_age_seconds"]) if r["oldest_waiting_age_seconds"] is not None else None
+        pending = queued + processing + retry_wait
+        tenants.append(
+            {
+                "tenant_id": str(r["tenant_id"]),
+                "pending": pending,
+                "queued": queued,
+                "processing": processing,
+                "active_leases": int(r["active_leases"] or 0),
+                "expired_leases": int(r["expired_leases"] or 0),
+                "retry_wait": retry_wait,
+                "completed": int(r["completed"] or 0),
+                "failed": int(r["failed"] or 0),
+                "retried_jobs": int(r["retried_jobs"] or 0),
+                "extra_attempts": int(r["extra_attempts"] or 0),
+                "latency_samples": samples,
+                "avg_inference_latency_ms": round(avg, 1) if avg is not None else None,
+                "oldest_waiting_age_seconds": round(age, 1) if age is not None else None,
+            }
+        )
+        for key in (
+            "queued",
+            "processing",
+            "active_leases",
+            "expired_leases",
+            "retry_wait",
+            "completed",
+            "failed",
+            "retried_jobs",
+            "extra_attempts",
+            "latency_samples",
+        ):
+            totals[key] += int(r[key] or 0)
+        totals["pending"] += pending
+        if avg is not None:
+            latency_weighted += avg * samples
+        if age is not None and (
+            totals["oldest_waiting_age_seconds"] is None
+            or age > totals["oldest_waiting_age_seconds"]
+        ):
+            totals["oldest_waiting_age_seconds"] = round(age, 1)
+    if totals["latency_samples"]:
+        totals["avg_inference_latency_ms"] = round(
+            latency_weighted / totals["latency_samples"], 1
+        )
+    return {"queue": totals, "tenants": tenants}
 
 
 # ---------------------------------------------------------------------------
@@ -1468,6 +1813,44 @@ def get_job(tenant_id: str, job_id: str, visitor_id: Optional[str] = None) -> Op
         raise AsyncStoreUnavailableError("async store unavailable") from exc
 
 
+def get_job_for_tenants(
+    tenant_ids: Sequence[str], job_id: str
+) -> Optional[JobRecord]:
+    """Tenant-scope-filtered worker job lookup.
+
+    Used by the multi-tenant worker routes after the credential guard has
+    produced an explicit authorized scope set. The SQL itself filters by the
+    scope list, so an unscoped job lookup by id does not exist on this path.
+    A job outside the scope list is indistinguishable from a nonexistent one.
+    """
+    from sqlalchemy import text
+
+    scopes = sorted({str(t).strip() for t in tenant_ids if str(t).strip()})
+    if not scopes or not job_id:
+        return None
+    try:
+        SessionLocal = _session_factory()
+    except AsyncStoreUnavailableError:
+        raise
+    except Exception as exc:
+        raise AsyncStoreUnavailableError("async store unavailable") from exc
+    try:
+        with SessionLocal() as session:
+            row = session.execute(
+                text(
+                    "SELECT " + _JOB_COLUMNS + " FROM platrixa_async_jobs "
+                    "WHERE job_id = :j AND tenant_id = ANY(:ts)"
+                ),
+                {"j": job_id, "ts": scopes},
+            ).mappings().first()
+        return _row_to_record(row) if row else None
+    except AsyncStoreUnavailableError:
+        raise
+    except Exception as exc:
+        logger.warning("async scoped job read failed: %s", type(exc).__name__)
+        raise AsyncStoreUnavailableError("async store unavailable") from exc
+
+
 def get_result_record(tenant_id: str, result_id: str, visitor_id: Optional[str] = None) -> Optional[JobRecord]:
     """Tenant-scoped result lookup with visitor ownership enforcement.
 
@@ -1562,6 +1945,7 @@ def claim_next_job(
     *,
     kind: Optional[str] = None,
     tenant_id: Optional[str] = None,
+    tenant_ids: Optional[Sequence[str]] = None,
 ) -> Optional[JobRecord]:
     """Atomically claim the next runnable job (worker side).
 
@@ -1622,6 +2006,14 @@ def claim_next_job(
     if tenant_id is not None:
         clauses.append("tenant_id = :tenant")
         params["tenant"] = tenant_id
+    if tenant_ids is not None:
+        scopes = sorted({str(t).strip() for t in tenant_ids if str(t).strip()})
+        if not scopes:
+            return None
+        if tenant_id is not None and str(tenant_id) not in scopes:
+            return None
+        clauses.append("tenant_id = ANY(:tenant_ids)")
+        params["tenant_ids"] = scopes
     where = " AND ".join(clauses)
 
     try:
@@ -1668,6 +2060,8 @@ def complete_job(
     request_id: Optional[str] = None,
     lease_owner: Optional[str] = None,
     lease_generation: Optional[int] = None,
+    tenant_id: Optional[str] = None,
+    inference_latency_ms: Optional[int] = None,
 ) -> bool:
     """Store the terminal 5D envelope for a COMPLETED job — FENCED.
 
@@ -1726,21 +2120,38 @@ def complete_job(
         SessionLocal = _session_factory()
         with SessionLocal() as session:
             with session.begin():
+                params = {
+                    "res": json.dumps(envelope, ensure_ascii=False),
+                    "st": http_status,
+                    "rid": (request_id or None),
+                    "j": job_id,
+                    "owner": lease_owner,
+                    "gen": int(lease_generation),
+                    "lat": (
+                        max(0, int(inference_latency_ms))
+                        if isinstance(inference_latency_ms, int)
+                        and not isinstance(inference_latency_ms, bool)
+                        else None
+                    ),
+                }
+                tenant_clause = ""
+                if tenant_id is not None:
+                    tenant_clause = " AND tenant_id = :tenant"
+                    params["tenant"] = tenant_id
                 result = session.execute(
                     text(
                         "UPDATE platrixa_async_jobs SET status = 'COMPLETED', "
                         "result_json = :res, http_status = :st, request_id = :rid, "
+                        "inference_latency_ms = COALESCE(:lat, inference_latency_ms), "
                         "lease_expires_at = NULL, lease_owner = NULL, "
                         "capacity_held = FALSE, "
                         "next_attempt_at = NULL, updated_at = now() "
                         "WHERE job_id = :j AND status = 'PROCESSING' "
                         "  AND lease_owner = :owner AND lease_generation = :gen "
                         "  AND lease_expires_at IS NOT NULL "
-                        "  AND lease_expires_at > clock_timestamp()"
+                        "  AND lease_expires_at > clock_timestamp()" + tenant_clause
                     ),
-                    {"res": json.dumps(envelope, ensure_ascii=False), "st": http_status,
-                     "rid": (request_id or None), "j": job_id,
-                     "owner": lease_owner, "gen": int(lease_generation)},
+                    params,
                 )
                 accepted = (result.rowcount or 0) == 1
                 if not accepted:
@@ -1813,6 +2224,7 @@ def fail_job(
     retryable: bool,
     lease_owner: Optional[str] = None,
     lease_generation: Optional[int] = None,
+    tenant_id: Optional[str] = None,
 ) -> bool:
     """Record a job failure — FENCED, and retry-aware (5K §9/§10).
 
@@ -1859,6 +2271,19 @@ def fail_job(
         SessionLocal = _session_factory()
         with SessionLocal() as session:
             with session.begin():
+                params = {
+                    "res": json.dumps(envelope, ensure_ascii=False),
+                    "st": http_status,
+                    "rt": bool(retryable),
+                    "j": job_id,
+                    "owner": lease_owner,
+                    "gen": int(lease_generation),
+                    "delay": retry_backoff_seconds(1),
+                }
+                tenant_clause = ""
+                if tenant_id is not None:
+                    tenant_clause = " AND tenant_id = :tenant"
+                    params["tenant"] = tenant_id
                 result = session.execute(
                     text(
                         "UPDATE platrixa_async_jobs SET "
@@ -1872,12 +2297,9 @@ def fail_job(
                         "             ELSE NULL END, "
                         "lease_expires_at = NULL, lease_owner = NULL, updated_at = now() "
                         "WHERE job_id = :j AND status = 'PROCESSING' "
-                        "  AND lease_owner = :owner AND lease_generation = :gen"
+                        "  AND lease_owner = :owner AND lease_generation = :gen" + tenant_clause
                     ),
-                    {"res": json.dumps(envelope, ensure_ascii=False), "st": http_status,
-                     "rt": bool(retryable), "j": job_id, "owner": lease_owner,
-                     "gen": int(lease_generation),
-                     "delay": retry_backoff_seconds(1)},
+                    params,
                 )
                 accepted = (result.rowcount or 0) == 1
                 if not accepted:
@@ -1895,7 +2317,12 @@ def fail_job(
 LEASE_EXHAUSTED_CODE = "LEASE_EXHAUSTED"
 
 
-def fail_exhausted_leases(*, tenant_id: str, kind: str) -> int:
+def fail_exhausted_leases(
+    *,
+    tenant_id: Optional[str] = None,
+    tenant_ids: Optional[Sequence[str]] = None,
+    kind: str,
+) -> int:
     """Terminalise jobs that no worker can ever claim again — bounded sweep.
 
     THE DEFECT THIS CLOSES: ``claim_next_job`` requires
@@ -1942,6 +2369,21 @@ def fail_exhausted_leases(*, tenant_id: str, kind: str) -> int:
         SessionLocal = _session_factory()
         with SessionLocal() as session:
             with session.begin():
+                params: Dict[str, Any] = {
+                    "res": _json.dumps(envelope, ensure_ascii=False),
+                    "k": kind,
+                }
+                if tenant_ids is not None:
+                    scopes = sorted({str(t).strip() for t in tenant_ids if str(t).strip()})
+                    if not scopes:
+                        return 0
+                    if tenant_id is not None and str(tenant_id) not in scopes:
+                        return 0
+                    tenant_clause = "tenant_id = ANY(:ts)"
+                    params["ts"] = scopes
+                else:
+                    tenant_clause = "tenant_id = :t"
+                    params["t"] = tenant_id
                 result = session.execute(
                     text(
                         "UPDATE platrixa_async_jobs SET "
@@ -1949,17 +2391,16 @@ def fail_exhausted_leases(*, tenant_id: str, kind: str) -> int:
                         "retryable = false, next_attempt_at = NULL, "
                         "capacity_held = FALSE, "
                         "lease_expires_at = NULL, lease_owner = NULL, updated_at = now() "
-                        "WHERE tenant_id = :t AND kind = :k AND status = 'PROCESSING' "
+                        "WHERE " + tenant_clause + " AND kind = :k AND status = 'PROCESSING' "
                         "  AND attempt_count >= max_attempts "
                         "  AND (lease_expires_at IS NULL OR lease_expires_at < now())"
                     ),
-                    {"res": _json.dumps(envelope, ensure_ascii=False), "t": tenant_id, "k": kind},
+                    params,
                 )
                 count = int(result.rowcount or 0)
                 if count:
                     logger.warning(
-                        "async job sweep: %d exhausted job(s) terminalised for tenant %s",
-                        count, str(tenant_id)[:14],
+                        "async job sweep: %d exhausted job(s) terminalised", count
                     )
                 return count
     except AsyncStoreUnavailableError:
@@ -2033,6 +2474,7 @@ def release_claim(
     *,
     lease_owner: str,
     lease_generation: int,
+    tenant_id: Optional[str] = None,
 ) -> bool:
     """Hand a claimed job back to the queue WITHOUT spending its attempt budget.
 
@@ -2057,6 +2499,15 @@ def release_claim(
         SessionLocal = _session_factory()
         with SessionLocal() as session:
             with session.begin():
+                params = {
+                    "j": job_id,
+                    "owner": lease_owner,
+                    "gen": int(lease_generation),
+                }
+                tenant_clause = ""
+                if tenant_id is not None:
+                    tenant_clause = " AND tenant_id = :tenant"
+                    params["tenant"] = tenant_id
                 result = session.execute(
                     text(
                         "UPDATE platrixa_async_jobs SET status = 'QUEUED', "
@@ -2066,13 +2517,9 @@ def release_claim(
                         "WHERE job_id = :j AND status = 'PROCESSING' "
                         "  AND lease_owner = :owner AND lease_generation = :gen "
                         "  AND lease_expires_at IS NOT NULL "
-                        "  AND lease_expires_at > clock_timestamp()"
+                        "  AND lease_expires_at > clock_timestamp()" + tenant_clause
                     ),
-                    {
-                        "j": job_id,
-                        "owner": lease_owner,
-                        "gen": int(lease_generation),
-                    },
+                    params,
                 )
                 accepted = (result.rowcount or 0) == 1
                 if not accepted:
@@ -2094,6 +2541,7 @@ def renew_lease(
     lease_owner: str,
     lease_generation: int,
     lease_seconds: Optional[int] = None,
+    tenant_id: Optional[str] = None,
 ) -> bool:
     """Extend the lease ONLY while this worker still owns it (5K §6).
 
@@ -2122,6 +2570,16 @@ def renew_lease(
         SessionLocal = _session_factory()
         with SessionLocal() as session:
             with session.begin():
+                params = {
+                    "lease": int(lease_seconds),
+                    "j": job_id,
+                    "owner": lease_owner,
+                    "gen": int(lease_generation),
+                }
+                tenant_clause = ""
+                if tenant_id is not None:
+                    tenant_clause = " AND tenant_id = :tenant"
+                    params["tenant"] = tenant_id
                 result = session.execute(
                     text(
                         "UPDATE platrixa_async_jobs SET "
@@ -2130,10 +2588,9 @@ def renew_lease(
                         "WHERE job_id = :j AND status = 'PROCESSING' "
                         "  AND lease_owner = :owner AND lease_generation = :gen "
                         "  AND lease_expires_at IS NOT NULL "
-                        "  AND lease_expires_at > clock_timestamp()"
+                        "  AND lease_expires_at > clock_timestamp()" + tenant_clause
                     ),
-                    {"lease": int(lease_seconds), "j": job_id,
-                     "owner": lease_owner, "gen": int(lease_generation)},
+                    params,
                 )
                 return (result.rowcount or 0) == 1
     except AsyncStoreUnavailableError:

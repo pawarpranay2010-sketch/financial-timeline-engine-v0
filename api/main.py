@@ -341,6 +341,14 @@ def create_app() -> FastAPI:
     from api.routes import owner_ops
 
     app.include_router(owner_ops.router)
+    # Owner-only worker credential lifecycle (issue/list/revoke/rotate).
+    from api.routes import worker_credentials as owner_worker_credentials
+
+    app.include_router(owner_worker_credentials.router)
+    # Owner-only component readiness and operational metrics.
+    from api.routes import readiness
+
+    app.include_router(readiness.router)
     # Phase 15: deterministic malformed-request normalization for /v1 only
     # (400 instead of the framework-default 422 for parsing/validation
     # failures). Browser-facing /api/v1 keeps its documented behavior.

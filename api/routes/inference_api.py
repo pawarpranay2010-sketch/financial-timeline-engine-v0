@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -84,6 +85,7 @@ from backend.auth import admission as admission_boundary
 from backend.auth import async_jobs, batch_jobs, transaction_quota
 from backend.auth import idempotency as idempotency_store
 from backend.auth import queue_capacity
+from backend.auth import worker_credentials
 
 # NOTE: `backend.model_provider.local_bridge` (and therefore
 # `backend.model_provider.remote_hf`, `requests`, …) is imported INSIDE the
@@ -132,6 +134,144 @@ def _tenant_api_key_guard(request: Request) -> None:
     reason, _adm = admission_boundary.authenticate_only(provided)
     if reason != admission_boundary.ADMIT_OK:
         raise _gate_http_exception(reason)
+
+
+# ---------------------------------------------------------------------------
+# Worker authentication — dedicated scoped credentials + legacy compatibility
+# ---------------------------------------------------------------------------
+
+WORKER_CREDENTIAL_HEADER = "x-platrixa-api-key"
+LEGACY_WORKER_KEYS_ENV = "PLATRIXA_WORKER_LEGACY_TENANT_KEYS_ENABLED"
+
+
+def _legacy_worker_keys_enabled() -> bool:
+    """Whether the existing Android worker's tenant-key path is still allowed.
+
+    Default is TRUE during migration so the deployed Android worker keeps
+    working unchanged. Operators set it to 0/false after every worker uses a
+    dedicated credential. Any malformed value resolves to FALSE (fail closed).
+    """
+    raw = (os.getenv(LEGACY_WORKER_KEYS_ENV, "") or "").strip().lower()
+    if not raw:
+        return True
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return False
+
+
+def _worker_api_key_guard(request: Request) -> None:
+    """Authenticate a worker call and publish explicit tenant scopes.
+
+    Order:
+      1. A worker-shaped credential (``wk_<32 hex>:<secret>``) is checked
+         against the dedicated registry. Unknown, revoked, malformed, or
+         scopeless credentials are rejected. There is no fallback from a bad
+         dedicated credential to a customer key.
+      2. Otherwise, when legacy compatibility is enabled, the existing
+         customer tenant-key path authenticates the caller and binds exactly
+         that one tenant. This preserves the current Android worker.
+
+    The tenant scope ALWAYS comes from authentication/configuration, never
+    from a request header, body, or path.
+    """
+    from fastapi import HTTPException
+
+    from api.routes.developer import _gate_http_exception
+
+    provided = request.headers.get(WORKER_CREDENTIAL_HEADER, "")
+    if not provided:
+        raise _gate_http_exception(admission_boundary.ADMIT_MISSING_KEY)
+
+    if worker_credentials.looks_like_worker_credential(provided):
+        try:
+            credential = worker_credentials.authenticate(provided)
+        except worker_credentials.WorkerCredentialStoreUnavailableError:
+            raise HTTPException(
+                status_code=503,
+                detail="WORKER_CREDENTIAL_STORE_UNAVAILABLE",
+                headers={"X-Platrixa-Error": "WORKER_CREDENTIAL_STORE_UNAVAILABLE"},
+            )
+        if credential is None:
+            raise _gate_http_exception(admission_boundary.ADMIT_MISSING_KEY)
+        request.state.worker_scopes = tuple(credential.tenant_scopes)
+        request.state.worker_credential_id = credential.credential_id
+        request.state.worker_lookup_id = credential.lookup_id
+        request.state.worker_auth_mode = "worker_credential"
+        return
+
+    if not _legacy_worker_keys_enabled():
+        raise _gate_http_exception(admission_boundary.ADMIT_MISSING_KEY)
+    reason, adm = admission_boundary.authenticate_only(provided)
+    if reason != admission_boundary.ADMIT_OK or adm is None:
+        raise _gate_http_exception(reason)
+    request.state.worker_scopes = (adm.tenant_id,)
+    request.state.worker_credential_id = None
+    request.state.worker_lookup_id = None
+    request.state.worker_auth_mode = "legacy_tenant_key"
+
+
+def _worker_scopes(request: Request) -> tuple:
+    scopes = getattr(request.state, "worker_scopes", None)
+    if not isinstance(scopes, tuple):
+        return tuple()
+    return tuple(str(s) for s in scopes if str(s).strip())
+
+
+def _worker_identity(request: Request) -> Dict[str, Any]:
+    scopes = _worker_scopes(request)
+    return {
+        "authenticated": bool(scopes),
+        "worker_id": _sanitize_worker_id(request.headers.get(WORKER_ID_HEADER, "")),
+        "auth_mode": getattr(request.state, "worker_auth_mode", None),
+        "credential_id": getattr(request.state, "worker_credential_id", None),
+        "lookup_id": getattr(request.state, "worker_lookup_id", None),
+        "tenant_scopes": list(scopes),
+        "shared_runner": bool(scopes) and len(scopes) >= 1,
+    }
+
+
+def _worker_resolve_job(
+    request: Request, job_id: str
+) -> Tuple[Optional[async_jobs.JobRecord], Optional[JSONResponse]]:
+    """Resolve an inference job within the authenticated worker's scopes."""
+    scopes = _worker_scopes(request)
+    if not scopes:
+        return None, _async_not_ready(
+            "ASYNC_UNAVAILABLE", None, "worker tenant scope unavailable"
+        )
+    try:
+        record = async_jobs.get_job_for_tenants(scopes, job_id)
+    except async_jobs.AsyncStoreUnavailableError:
+        return None, _async_not_ready("ASYNC_UNAVAILABLE", None, "async store unavailable")
+    if record is None or record.kind != async_jobs.JOB_KIND_INFERENCE:
+        return None, _error_response(
+            404, "JOB_NOT_FOUND", "no such job for this worker scope", request_id=None
+        )
+    return record, None
+
+
+def _inference_latency_ms(request: Request, body: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """Optional measured model duration from a worker (bounded integer).
+
+    Read from the body first, then the header. It is operational metadata only:
+    it never affects candidate authority or the deterministic kernel result.
+    """
+    raw: Any = None
+    if isinstance(body, dict) and "inference_latency_ms" in body:
+        raw = body.get("inference_latency_ms")
+    if raw is None:
+        raw = request.headers.get("x-platrixa-inference-latency-ms")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if value < 0 or value > 86_400_000:
+        return None
+    return value
 
 
 def _enforce_tenant_rate_limit(tenant: str):
@@ -581,13 +721,127 @@ async def create_inference_job(request: Request) -> JSONResponse:
 
 
 # ---------------------------------------------------------------------------
+# Worker identity and runtime status (scope-visible, no secrets)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/v1/worker/identity",
+    dependencies=[Depends(_worker_api_key_guard)],
+    responses={
+        200: {"description": "Authenticated worker scopes and auth mode. No secret material."},
+        401: {"description": "Missing, invalid, revoked, or unauthorized worker credential."},
+        503: {"description": "Worker credential store unavailable (fail closed)."},
+    },
+)
+async def get_worker_identity(request: Request) -> JSONResponse:
+    """Let a shared runner verify its credential and authorized tenant scopes.
+
+    The response never includes the credential, a hash, or another tenant's
+    private data. The scopes come only from the authenticated credential.
+    """
+    identity = _worker_identity(request)
+    if not identity["tenant_scopes"]:
+        return _async_not_ready(
+            "ASYNC_UNAVAILABLE", None, "worker tenant scope unavailable"
+        )
+    return JSONResponse(
+        status_code=200,
+        content={"api_version": API_VERSION, **identity, "legacy_compat_enabled": _legacy_worker_keys_enabled()},
+    )
+
+
+@router.post(
+    "/v1/worker/status",
+    dependencies=[Depends(_worker_api_key_guard)],
+    responses={
+        200: {"description": "Operational status recorded; no job content or secrets stored."},
+        400: {"description": "Missing worker id or malformed status body."},
+        401: {"description": "Missing, invalid, revoked, or unauthorized worker credential."},
+        503: {"description": "Store unavailable (fail closed)."},
+    },
+)
+async def report_worker_status(request: Request) -> JSONResponse:
+    """Record worker state, model availability, and last inference evidence.
+
+    This is deliberately separate from a bare heartbeat: readiness uses the
+    model_ready and last_inference_ok fields, not liveness alone. Tenant input
+    and job content are never part of this payload.
+    """
+    scopes = _worker_scopes(request)
+    if not scopes:
+        return _async_not_ready("ASYNC_UNAVAILABLE", None, "worker tenant scope unavailable")
+    worker_id = _sanitize_worker_id(request.headers.get(WORKER_ID_HEADER, ""))
+    if worker_id is None:
+        return _error_response(
+            400, "REQUEST_MALFORMED", "a bounded X-Platrixa-Worker-Id header is required", request_id=None
+        )
+    if not async_jobs.async_configured():
+        return _async_not_ready("ASYNC_NOT_CONFIGURED", None, "this deployment has no durable async store configured")
+    try:
+        body = await request.json()
+    except Exception:
+        return _error_response(400, "REQUEST_MALFORMED", "request body could not be parsed as JSON", request_id=None)
+    if not isinstance(body, dict):
+        return _error_response(400, "REQUEST_MALFORMED", "request body must be a JSON object", request_id=None)
+
+    def _bool_or_none(key: str) -> Optional[bool]:
+        value = body.get(key)
+        return value if isinstance(value, bool) else None
+
+    model_ids = body.get("model_ids")
+    if isinstance(model_ids, list):
+        clean_ids = [str(m)[:128] for m in model_ids if isinstance(m, str) and m.strip()][:20]
+    else:
+        clean_ids = []
+    state = body.get("state")
+    inference_state = body.get("inference_state")
+    model_reason = body.get("model_reason")
+    latency = body.get("last_latency_ms")
+    if isinstance(latency, bool) or not isinstance(latency, int) or latency < 0:
+        latency = None
+    err = body.get("last_error_code")
+    try:
+        result = async_jobs.record_worker_status(
+            worker_id=worker_id,
+            credential_id=getattr(request.state, "worker_credential_id", None),
+            auth_mode=str(getattr(request.state, "worker_auth_mode", "unknown")),
+            tenant_scopes=scopes,
+            state=str(state or ""),
+            model_ready=_bool_or_none("model_ready"),
+            model_reason=str(model_reason or ""),
+            model_ids=clean_ids,
+            inference_state=str(inference_state or "unknown"),
+            last_inference_ok=_bool_or_none("last_inference_ok"),
+            last_latency_ms=latency,
+            last_error_code=str(err)[:64] if err is not None else None,
+            inference_performed=bool(body.get("inference_performed") is True),
+            reset_inference=bool(body.get("reset_inference") is True),
+        )
+    except async_jobs.AsyncStoreUnavailableError:
+        return _async_not_ready("ASYNC_UNAVAILABLE", None, "async store unavailable")
+    except Exception:
+        return _error_response(400, "REQUEST_MALFORMED", "status body is invalid", request_id=None)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "api_version": API_VERSION,
+            "recorded": True,
+            "worker_id": result["worker_id"],
+            "tenant_scopes": list(scopes),
+            "last_seen_at": result["last_seen_at"],
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
 # POST /v1/worker/jobs/claim — claim ONE inference job for THIS tenant
 # ---------------------------------------------------------------------------
 
 
 @router.post(
     "/v1/worker/jobs/claim",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "One claimed job with its lease, or an explicit no-work response."},
         503: {"description": "ASYNC_UNAVAILABLE — store down (fail closed) or not configured."},
@@ -625,26 +879,31 @@ async def claim_inference_job(request: Request) -> JSONResponse:
     if not async_jobs.async_configured():
         return _async_not_ready("ASYNC_NOT_CONFIGURED", None, "this deployment has no durable async store configured")
 
-    tenant = _resolve_idempotency_tenant(request)
-    if tenant is None:
-        return _async_not_ready("ASYNC_UNAVAILABLE", None, "async store unavailable")
+    scopes = _worker_scopes(request)
+    if not scopes:
+        return _async_not_ready("ASYNC_UNAVAILABLE", None, "worker tenant scope unavailable")
 
-    limited = _enforce_tenant_rate_limit(tenant)
-    if limited is not None:
-        return limited
+    # Preserve the existing single-tenant claim rate limit. A multi-scope
+    # worker poll is operational traffic, not a developer request; it must not
+    # consume one arbitrary tenant's rate budget.
+    if len(scopes) == 1:
+        limited = _enforce_tenant_rate_limit(scopes[0])
+        if limited is not None:
+            return limited
 
     # A polling worker is alive even when the queue is empty. Record presence
     # before the claim so NO_WORK still counts as a fresh heartbeat.
-    _record_worker_presence(request, tenant)
+    for scope in scopes:
+        _record_worker_presence(request, scope)
 
     owner = _claim_owner(request)
     # Opportunistic sweep: a job whose retry budget is spent and whose lease has
     # lapsed can never be claimed again, so without this it would sit in
-    # PROCESSING forever. Tenant-scoped, expiry-gated and budget-gated; a store
+    # PROCESSING forever. Scope-filtered, expiry-gated and budget-gated; a store
     # failure here is not fatal because the claim below reports it honestly.
     try:
         async_jobs.fail_exhausted_leases(
-            tenant_id=tenant, kind=async_jobs.JOB_KIND_INFERENCE
+            tenant_ids=scopes, kind=async_jobs.JOB_KIND_INFERENCE
         )
     except async_jobs.AsyncStoreUnavailableError:
         logger.warning("inference claim: exhausted-lease sweep skipped (store unavailable)")
@@ -657,7 +916,7 @@ async def claim_inference_job(request: Request) -> JSONResponse:
             lease_seconds=lease_seconds,
             owner=owner,
             kind=async_jobs.JOB_KIND_INFERENCE,
-            tenant_id=tenant,
+            tenant_ids=scopes,
         )
     except async_jobs.AsyncStoreUnavailableError:
         return _async_not_ready("ASYNC_UNAVAILABLE", None, "async store unavailable")
@@ -705,6 +964,7 @@ async def claim_inference_job(request: Request) -> JSONResponse:
         # returned, so a reclaimed job resumes instead of re-running work whose
         # outcome is already committed. Inputs come from the SERVER's stored
         # payload, never from the claim request.
+        tenant = record.tenant_id
         try:
             rows = batch_jobs.rows_for_job(tenant, record.job_id)
         except async_jobs.AsyncStoreUnavailableError:
@@ -753,6 +1013,7 @@ async def claim_inference_job(request: Request) -> JSONResponse:
                 "status": "CLAIMED",
                 "job": {
                     "job_id": record.job_id,
+                    "tenant_id": record.tenant_id,
                     "request_id": record.request_id,
                     "mode": mode,
                     "transaction_count": int(getattr(record, "transaction_count", len(claimed)) or len(claimed)),
@@ -783,6 +1044,7 @@ async def claim_inference_job(request: Request) -> JSONResponse:
             "status": "CLAIMED",
             "job": {
                 "job_id": record.job_id,
+                "tenant_id": record.tenant_id,
                 "request_id": record.request_id,
                 "raw_input": raw_input,
                 "lease": lease_block,
@@ -798,7 +1060,7 @@ async def claim_inference_job(request: Request) -> JSONResponse:
 
 @router.post(
     "/v1/worker/jobs/{job_id}/lease",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "Lease renewed for the current owner/generation."},
         404: {"description": "JOB_NOT_FOUND — no such inference job for this tenant (non-disclosing)."},
@@ -829,18 +1091,11 @@ async def renew_inference_lease(job_id: str, request: Request) -> JSONResponse:
         return _error_response(400, "REQUEST_MALFORMED", "lease proof requires owner and generation", request_id=None)
     owner, generation = proof
 
-    tenant = _resolve_idempotency_tenant(request)
-    if tenant is None:
-        return _async_not_ready("ASYNC_UNAVAILABLE", None, "async store unavailable")
-
-    try:
-        record = async_jobs.get_job(tenant, job_id)
-    except async_jobs.AsyncStoreUnavailableError:
-        return _async_not_ready("ASYNC_UNAVAILABLE", None, "async store unavailable")
-    # Tenant ownership is checked BEFORE anything else, and a foreign job is
-    # indistinguishable from a nonexistent one.
-    if record is None or record.kind != async_jobs.JOB_KIND_INFERENCE:
-        return _error_response(404, "JOB_NOT_FOUND", "no such job for this tenant", request_id=None)
+    record, resolve_error = _worker_resolve_job(request, job_id)
+    if resolve_error is not None:
+        return resolve_error
+    assert record is not None
+    tenant = record.tenant_id
 
     lease_seconds = async_jobs.inference_lease_seconds()
     try:
@@ -849,6 +1104,7 @@ async def renew_inference_lease(job_id: str, request: Request) -> JSONResponse:
             lease_owner=owner,
             lease_generation=generation,
             lease_seconds=lease_seconds,
+            tenant_id=tenant,
         )
     except async_jobs.AsyncStoreUnavailableError:
         return _async_not_ready("ASYNC_UNAVAILABLE", None, "async store unavailable")
@@ -898,7 +1154,7 @@ async def renew_inference_lease(job_id: str, request: Request) -> JSONResponse:
 
 @router.post(
     "/v1/worker/jobs/{job_id}/result",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "The authoritative 5D envelope (engine terminal state verbatim)."},
         400: {"description": "Malformed submission (missing lease proof / bridge_body)."},
@@ -1000,20 +1256,12 @@ async def submit_inference_result(job_id: str, request: Request) -> JSONResponse
         return _error_response(400, "REQUEST_MALFORMED", "lease proof requires owner and generation", request_id=rid)
     owner, generation = proof
 
-    tenant = _resolve_idempotency_tenant(request)
-    if tenant is None:
-        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
-
+    record, resolve_error = _worker_resolve_job(request, job_id)
+    if resolve_error is not None:
+        return resolve_error
+    assert record is not None
+    tenant = record.tenant_id
     _record_worker_presence(request, tenant, owner)
-
-    try:
-        record = async_jobs.get_job(tenant, job_id)
-    except async_jobs.AsyncStoreUnavailableError:
-        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
-    # Tenant- AND kind-scoped: a foreign job, a nonexistent job, and a document
-    # job are all the same non-disclosing 404.
-    if record is None or record.kind != async_jobs.JOB_KIND_INFERENCE:
-        return _error_response(404, "JOB_NOT_FOUND", "no such job for this tenant", request_id=rid)
 
     # ---- batch jobs use the batch submission contract ---------------------
     if str(
@@ -1024,6 +1272,7 @@ async def submit_inference_result(job_id: str, request: Request) -> JSONResponse
     if "bridge_body" not in body:
         return _error_response(400, "REQUEST_MALFORMED", "bridge_body is required", request_id=rid)
     bridge_body = body.get("bridge_body")
+    inference_latency_ms = _inference_latency_ms(request, body)
 
     # ---- duplicate submission: the STORED result, no kernel, no overwrite --
     if record.status == async_jobs.STATUS_COMPLETED and record.result_json:
@@ -1112,6 +1361,8 @@ async def submit_inference_result(job_id: str, request: Request) -> JSONResponse
             request_id=content.get("request_id") or record.request_id,
             lease_owner=owner,
             lease_generation=generation,
+            tenant_id=tenant,
+            inference_latency_ms=inference_latency_ms,
         )
     except async_jobs.AsyncStoreUnavailableError:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable; result not persisted")
@@ -1203,7 +1454,7 @@ MAX_FAILURE_MESSAGE_CHARS = 200
 
 @router.post(
     "/v1/worker/jobs/{job_id}/failure",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "The failure was recorded; the job is RETRY_WAIT (budget left) or FAILED (terminal)."},
         400: {"description": "Malformed report (missing lease proof, or an unsupported failure code)."},
@@ -1312,20 +1563,12 @@ async def report_inference_failure(job_id: str, request: Request) -> JSONRespons
     # and stored only inside the error envelope (never in a result).
     message = " ".join(str(raw_message or "").split())[:MAX_FAILURE_MESSAGE_CHARS]
 
-    tenant = _resolve_idempotency_tenant(request)
-    if tenant is None:
-        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
-
+    record, resolve_error = _worker_resolve_job(request, job_id)
+    if resolve_error is not None:
+        return resolve_error
+    assert record is not None
+    tenant = record.tenant_id
     _record_worker_presence(request, tenant, owner)
-
-    try:
-        record = async_jobs.get_job(tenant, job_id)
-    except async_jobs.AsyncStoreUnavailableError:
-        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
-    # Tenant- AND kind-scoped: foreign, nonexistent and document jobs are all the
-    # same non-disclosing 404.
-    if record is None or record.kind != async_jobs.JOB_KIND_INFERENCE:
-        return _error_response(404, "JOB_NOT_FOUND", "no such job for this tenant", request_id=rid)
 
     # An authoritative result already exists: a failure report must never be able
     # to sit beside it (or worse, replace its status).
@@ -1376,6 +1619,7 @@ async def report_inference_failure(job_id: str, request: Request) -> JSONRespons
             retryable=retryable,
             lease_owner=owner,
             lease_generation=generation,
+            tenant_id=tenant,
         )
     except async_jobs.AsyncStoreUnavailableError:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable; failure not recorded")
@@ -1413,7 +1657,7 @@ async def report_inference_failure(job_id: str, request: Request) -> JSONRespons
 
 @router.post(
     "/v1/worker/jobs/{job_id}/release",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "The claim was returned to the queue (attempt budget refunded), or the job was already final."},
         400: {"description": "Malformed release request (missing lease proof or unsupported reason)."},
@@ -1458,18 +1702,12 @@ async def release_inference_claim(job_id: str, request: Request) -> JSONResponse
             request_id=rid,
         )
 
-    tenant = _resolve_idempotency_tenant(request)
-    if tenant is None:
-        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
-
+    record, resolve_error = _worker_resolve_job(request, job_id)
+    if resolve_error is not None:
+        return resolve_error
+    assert record is not None
+    tenant = record.tenant_id
     _record_worker_presence(request, tenant, owner)
-
-    try:
-        record = async_jobs.get_job(tenant, job_id)
-    except async_jobs.AsyncStoreUnavailableError:
-        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
-    if record is None or record.kind != async_jobs.JOB_KIND_INFERENCE:
-        return _error_response(404, "JOB_NOT_FOUND", "no such job for this tenant", request_id=rid)
 
     if record.status != async_jobs.STATUS_PROCESSING:
         # Idempotent: the job already left PROCESSING (maybe another attempt is
@@ -1492,7 +1730,10 @@ async def release_inference_claim(job_id: str, request: Request) -> JSONResponse
 
     try:
         released = async_jobs.release_claim(
-            job_id, lease_owner=owner, lease_generation=generation
+            job_id,
+            lease_owner=owner,
+            lease_generation=generation,
+            tenant_id=tenant,
         )
     except async_jobs.AsyncStoreUnavailableError:
         return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable; claim not released")
@@ -1556,6 +1797,7 @@ def _fail_inference_job(record: async_jobs.JobRecord, code: str, message: str) -
             retryable=retryable,
             lease_owner=record.lease_owner,
             lease_generation=record.lease_generation,
+            tenant_id=record.tenant_id,
         )
     except async_jobs.AsyncStoreUnavailableError:
         logger.warning("inference job %s failure store write failed", record.job_id[:14])
@@ -2070,7 +2312,7 @@ def _ordered_state_response(
 
 @router.post(
     "/v1/worker/jobs/{job_id}/transactions/{transaction_id}/result",
-    dependencies=[Depends(_tenant_api_key_guard)],
+    dependencies=[Depends(_worker_api_key_guard)],
     responses={
         200: {"description": "The transaction's outcome, plus the approved state for the next transaction (or the finalized batch envelope)."},
         400: {"description": "Malformed submission, unknown transaction, or an ordered batch used the wrong route."},
@@ -2116,16 +2358,11 @@ async def submit_batch_transaction_result(
         return _error_response(400, "REQUEST_MALFORMED", "lease proof requires owner and generation", request_id=rid)
     owner, generation = proof
 
-    tenant = _resolve_idempotency_tenant(request)
-    if tenant is None:
-        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
-
-    try:
-        record = async_jobs.get_job(tenant, job_id)
-    except async_jobs.AsyncStoreUnavailableError:
-        return _async_not_ready("ASYNC_UNAVAILABLE", rid, "async store unavailable")
-    if record is None or record.kind != async_jobs.JOB_KIND_INFERENCE:
-        return _error_response(404, "JOB_NOT_FOUND", "no such job for this tenant", request_id=rid)
+    record, resolve_error = _worker_resolve_job(request, job_id)
+    if resolve_error is not None:
+        return resolve_error
+    assert record is not None
+    tenant = record.tenant_id
 
     mode = str(
         getattr(record, "batch_mode", batch_jobs.MODE_SINGLE) or batch_jobs.MODE_SINGLE

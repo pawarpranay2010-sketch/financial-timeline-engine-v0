@@ -247,6 +247,10 @@ MODEL_DIALECT_ENV = "PLATRIXA_WORKER_MODEL_DIALECT"
 MODEL_PROVIDER_ENV = "PLATRIXA_WORKER_MODEL_PROVIDER"
 RATE_LIMIT_MAX_RETRIES_ENV = "PLATRIXA_WORKER_RATE_LIMIT_MAX_RETRIES"
 RATE_LIMIT_MAX_WAIT_ENV = "PLATRIXA_WORKER_RATE_LIMIT_MAX_WAIT_S"
+STATUS_REPORTING_ENV = "PLATRIXA_WORKER_REPORT_STATUS"
+STATUS_PATH = "/v1/worker/status"
+IDENTITY_PATH = "/v1/worker/identity"
+TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # Provenance labels. ``android-llama-server`` is the REAL backend for the
 # supported loopback configuration (the phone's llama.cpp server), so defaulting
@@ -829,6 +833,10 @@ class WorkerConfig:
     # opened: this is the "equivalent local status mechanism" the worker's
     # no-inbound-surface rule allows.
     status_file: Optional[str] = None
+    # Shared multi-tenant runner reports operational state/model readiness to
+    # the API so owner readiness can distinguish heartbeat from real inference.
+    # Off by default so existing Android worker traffic is unchanged.
+    status_reporting: bool = False
 
 
 @dataclass(frozen=True)
@@ -1066,6 +1074,9 @@ class ClaimedJob:
     request_id: Optional[str]
     raw_input: str
     state: LeaseState
+    # Tenant that owns this job, as reported by the server. Optional so an
+    # older server (which did not include it) remains compatible.
+    tenant_id: Optional[str] = None
     # Batch shape. Defaults keep every pre-batch construction site (and the
     # existing test fixtures) a single-transaction job.
     mode: str = MODE_SINGLE
@@ -1107,6 +1118,11 @@ class ModelReadiness:
     reason: str
     model_ids: Tuple[str, ...] = ()
     checked_at: float = 0.0
+
+    @property
+    def probe_configured(self) -> bool:
+        """Alias for ``configured`` for test / API compatibility."""
+        return self.configured
 
 
 class SubmitOutcome(dict):
@@ -1402,6 +1418,12 @@ class OutboundInferenceWorker:
         self._last_completed_job_id: Optional[str] = None
         self._last_completed_at: Optional[float] = None
         self._last_failure_category: Optional[str] = None
+        self._status_reporting = bool(getattr(config, "status_reporting", False))
+        self._inference_state: str = "unknown"
+        self._last_inference_ok: Optional[bool] = None
+        self._last_latency_ms: Optional[int] = None
+        self._last_error_code: Optional[str] = None
+        self._last_job_latency_ms: Optional[int] = None
 
     # -- introspection ----------------------------------------------------
 
@@ -1913,6 +1935,45 @@ class OutboundInferenceWorker:
             timeout=float(self._config.request_timeout_s),
         )
 
+    def _report_status(
+        self,
+        *,
+        model_ready: Optional[bool] = None,
+        model_reason: str = "",
+        model_ids: Tuple[str, ...] = (),
+        inference_performed: bool = False,
+        reset_inference: bool = False,
+    ) -> None:
+        """Best-effort operational status post for shared runners.
+
+        Disabled by default so the existing Android worker makes no new calls.
+        A 404/405 from an older API is ignored: status reporting is additive.
+        No credential, tenant input, or model output is included.
+        """
+        if not self._status_reporting:
+            return
+        payload: Dict[str, Any] = {
+            "state": self._state,
+            "model_ready": model_ready,
+            "model_reason": model_reason,
+            "model_ids": list(model_ids),
+            "inference_state": self._inference_state,
+            "last_inference_ok": self._last_inference_ok,
+            "last_latency_ms": self._last_latency_ms,
+            "last_error_code": self._last_error_code,
+            "inference_performed": bool(inference_performed),
+            "reset_inference": bool(reset_inference),
+        }
+        try:
+            response = self._api_post(self._api_base_url + STATUS_PATH, payload)
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status in (404, 405):
+                logger.debug("worker status endpoint not available (HTTP %s)", status)
+            elif status >= 400:
+                logger.debug("worker status report refused (HTTP %s)", status)
+        except Exception as exc:
+            logger.debug("worker status report skipped: %s", type(exc).__name__)
+
     # -- claim ------------------------------------------------------------
 
     def claim(self) -> ClaimResult:
@@ -2043,6 +2104,11 @@ class OutboundInferenceWorker:
         if request_id is not None and not isinstance(request_id, str):
             raise MalformedResponseError("claimed job request_id must be a string when present")
 
+        tenant_id = job.get("tenant_id")
+        if tenant_id is not None:
+            if not isinstance(tenant_id, str) or not TENANT_ID_RE.match(tenant_id):
+                raise MalformedResponseError("claimed job tenant_id is not a bounded tenant identifier")
+
         lease = job.get("lease")
         if not isinstance(lease, dict):
             raise MalformedResponseError("claimed job has no lease object")
@@ -2073,6 +2139,7 @@ class OutboundInferenceWorker:
             request_id=request_id if isinstance(request_id, str) and request_id else None,
             raw_input=raw_input,
             state=state,
+            tenant_id=tenant_id,
             mode=mode,
             transactions=transactions,
             batch_budget_seconds=batch_budget_seconds,
@@ -2479,7 +2546,13 @@ class OutboundInferenceWorker:
 
     # -- submission -------------------------------------------------------
 
-    def submit_result(self, job: ClaimedJob, bridge_body: Dict[str, Any]) -> SubmitOutcome:
+    def submit_result(
+        self,
+        job: ClaimedJob,
+        bridge_body: Dict[str, Any],
+        *,
+        inference_latency_ms: Optional[int] = None,
+    ) -> SubmitOutcome:
         """Submit the COMPLETE bridge body under this lease.
 
         The payload is ``{"lease": {...}, "bridge_body": {...}}`` exactly as the
@@ -2502,6 +2575,8 @@ class OutboundInferenceWorker:
         payload: Dict[str, Any] = {"lease": state.proof.to_wire(), "bridge_body": bridge_body}
         if job.request_id:
             payload["request_id"] = job.request_id
+        if inference_latency_ms is not None:
+            payload["inference_latency_ms"] = max(0, int(inference_latency_ms))
         return self._submit_payload(state.result_url, payload, state)
 
     def _submit_payload(
@@ -2802,11 +2877,16 @@ class OutboundInferenceWorker:
                     )
             if job.is_batch:
                 return self._process_batch_locked(job, deadline=self._batch_deadline(job))
+            model_started = time.perf_counter()
+            self._last_job_latency_ms = None
             bridge_body = self.call_bridge(job.raw_input)
+            self._last_job_latency_ms = max(0, int((time.perf_counter() - model_started) * 1000))
             # S3: the model phase is over; the submission phase is observable on
             # its own so "slow model" and "slow API" are distinguishable.
             self.set_state(STATE_REPORTING, detail=f"job {job.job_id}")
-            return self.submit_result(job, bridge_body)
+            return self.submit_result(
+                job, bridge_body, inference_latency_ms=self._last_job_latency_ms
+            )
         finally:
             if slot_token is not None and self._slot_limiter is not None:
                 try:
@@ -2976,6 +3056,7 @@ class OutboundInferenceWorker:
         backoff = float(self._config.poll_interval_s)
         self._started_at = time.time()
         self.set_state(STATE_STARTING)
+        self._report_status(reset_inference=True)
         while not self._stop_event.is_set():
             if max_polls is not None and polls >= max_polls:
                 break
@@ -2997,6 +3078,11 @@ class OutboundInferenceWorker:
                         "model not ready (%s); no job claimed (wait %d)",
                         readiness.reason, report["readiness_waits"],
                     )
+                    self._report_status(
+                        model_ready=False,
+                        model_reason=readiness.reason,
+                        model_ids=readiness.model_ids,
+                    )
                     # A bounded run (--once / --max-polls) must terminate even
                     # when the model never becomes ready; a continuous run keeps
                     # waiting, which is what a supervised service wants.
@@ -3007,6 +3093,12 @@ class OutboundInferenceWorker:
                     self._sleep(float(self._config.poll_interval_s))
                     continue
             self.set_state(STATE_READY)
+            readiness = self._last_readiness
+            self._report_status(
+                model_ready=True if readiness is not None and readiness.probe_configured else None,
+                model_reason=readiness.reason if readiness is not None else "local bridge mode",
+                model_ids=readiness.model_ids if readiness is not None else (),
+            )
             polls += 1
             report["claims"] += 1
             try:
@@ -3094,6 +3186,16 @@ class OutboundInferenceWorker:
                 report["bridge_failures"] += 1
                 self._last_failure_category = classify_processing_failure(exc)[0]
                 self._report_processing_failure(job, exc, report)
+                self._last_inference_ok = False
+                self._inference_state = "unavailable"
+                self._last_error_code = self._last_failure_category
+                self._last_latency_ms = self._last_job_latency_ms
+                self._report_status(
+                    model_ready=False,
+                    model_reason=self._last_failure_category or "inference failed",
+                    model_ids=(),
+                    inference_performed=True,
+                )
                 continue
             except ApiError as exc:
                 # A SUBMISSION-stage rejection is the server's decision about this
@@ -3158,6 +3260,11 @@ class OutboundInferenceWorker:
                 self._last_completed_at = time.time()
                 self._last_run_stats = {"accepted": completed, "replayed": replayed}
                 logger.info("job %s: result ACCEPTED (fresh fenced commit)", job.job_id)
+            self._last_inference_ok = True
+            self._inference_state = "verified" if not envelope.replayed else "replayed"
+            self._last_error_code = None
+            self._last_latency_ms = self._last_job_latency_ms
+            self._report_status(inference_performed=True)
             # Record the confirmed submission outcome BEFORE invoking the callback:
             # if the callback raises after the server accepted the result, the
             # committed-result statistics must already reflect the server's
@@ -3166,6 +3273,7 @@ class OutboundInferenceWorker:
                 on_result(job, envelope)
         self._last_run_stats = {"accepted": completed, "replayed": replayed}
         self.set_state(STATE_STOPPED)
+        self._report_status()
         return completed
 
     def stop(self) -> None:
@@ -3254,7 +3362,20 @@ def build_config(args: argparse.Namespace) -> WorkerConfig:
         # getattr: build_config is also used by tests/harnesses that construct a
         # Namespace before the S3 flag existed.
         status_file=getattr(args, "status_file", None) or os.environ.get(STATUS_FILE_ENV, "") or None,
+        status_reporting=bool(getattr(args, "report_worker_status", False))
+        or _bool_option(STATUS_REPORTING_ENV),
     )
+
+
+def _bool_option(env_name: str) -> bool:
+    raw = (os.environ.get(env_name, "") or "").strip().lower()
+    if not raw:
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise WorkerConfigError(f"{env_name} must be a boolean (true/false)")
 
 
 def _int_option(explicit: Optional[int], env_name: str, default: int) -> int:
@@ -3331,6 +3452,9 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--status-file", default=None,
                         help="write a secret-free JSON health snapshot here after every state change; "
                              f"env {STATUS_FILE_ENV}")
+    parser.add_argument("--report-worker-status", action="store_true",
+                        help="report model readiness and inference outcome to the API; "
+                             f"env {STATUS_REPORTING_ENV} (shared multi-tenant runner)")
     parser.add_argument("--print-status", action="store_true",
                         help="print the JSON at --status-file and exit (no network, no worker)")
     parser.add_argument("--slot-dir", default=os.environ.get("PLATRIXA_SLOT_DIR", ""),
